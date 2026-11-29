@@ -24,6 +24,14 @@ flowchart LR
 
 ## Reading workbench
 
+`scripts/ui-assets.mjs` fingerprints the complete native UI graph using plugin version plus
+bootstrap/controller/XHTML/CSS/workbench contents. Packaged bootstrap loads the fingerprinted
+controller and passes that revision to the native opener. The matching XHTML references only
+its fingerprinted stylesheet and script; mutable file aliases are not packaged. This prevents
+Gecko chrome/JAR stylesheet and document caches from mixing a new document with old layout rules
+after an in-place upgrade. Singleton discovery recognizes legacy and fingerprinted document URLs.
+
+
 The workbench presents a paragraph list, original-page preview and Chinese editor. `sourcePreview.ts`
 converts bottom-left PDF rectangles into page-relative highlights, including nonzero crop origins.
 The source-bound controller bridge validates attachment/project/hash before and after local offscreen

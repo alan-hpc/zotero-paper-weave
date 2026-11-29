@@ -16,7 +16,7 @@ import { copyBytes,ByteSource } from './bytes';
 import { applyProseGroups } from './proseGroups';
 import {persistOutput,refreshOutput} from './outputs';
 
-let meta: { id: string; version: string; rootURI: string };
+let meta: { id: string; version: string; rootURI: string; uiRevision?:string };
 const menus = new Map<any, { nodes: any[]; popup: any; listener: any }>();
 const windows = new Map<string, any>();
 const locks = new Set<string>();
@@ -31,6 +31,7 @@ const origin = 'chrome://paperweave';
 const realm = (base: string,name?:ProviderName) => endpoint(base)+(name?'#paperweave-'+name:'');
 const directory = () => PathUtils.join(Zotero.DataDirectory.dir, 'paperweave');
 const WORKBENCH_URL='chrome://paperweave/content/workbench.xhtml';
+const workbenchURL=()=>meta.uiRevision?WORKBENCH_URL.replace('workbench.xhtml',`workbench-${meta.uiRevision}.xhtml`):WORKBENCH_URL;
 const WORKBENCH_NAME='paperweave-workbench';
 interface WorkbenchRegistry { schema:1; windows:Set<any>; opening?:Promise<void>; latestRequest?:string }
 function workbenchRegistry():WorkbenchRegistry {
@@ -51,7 +52,7 @@ function isWorkbench(w:any):boolean {
   try{if(w.name===WORKBENCH_NAME||w.name?.startsWith(WORKBENCH_NAME+'-'))return true;}catch{}
   try{if(w.document?.documentElement?.getAttribute('windowtype')==='paperweave:workbench')return true;}catch{}
   for(const read of [()=>w.location?.href,()=>w.document?.documentURI]){
-    try{if(read()?.split(/[?#]/,1)[0]===WORKBENCH_URL)return true;}catch{}
+    try{if(/^chrome:\/\/paperweave\/content\/workbench(?:-[a-f0-9]{20})?\.xhtml(?:[?#]|$)/u.test(read()||''))return true;}catch{}
   }
   return false;
 }
@@ -431,7 +432,7 @@ export async function openWorkbench(window:any,itemID?:number,context:OpenContex
     if(!current())return;
     const bridge=createWorkbenchBridge(item,requestID);
     // A fresh native target prevents Gecko from recycling another document's arguments.
-    const w=dialogOwner(window).openDialog(WORKBENCH_URL,WORKBENCH_NAME+'-'+requestID,
+    const w=dialogOwner(window).openDialog(workbenchURL(),WORKBENCH_NAME+'-'+requestID,
       'chrome,resizable,centerscreen,width=1140,height=840',bridge);
     if(!w)throw new Error('无法打开 PaperWeave 工作台。');
     windows.set(`${item.libraryID}:${item.key}`,w);shared.windows.add(w);

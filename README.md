@@ -12,13 +12,13 @@
 
 ## 安装与升级
 
-当前源码版本为 **[0.1.0-alpha.53](docs/releases/v0.1.0-alpha.53.md)**。采用三栏阅读工作台：左侧选段落，中间自动定位并高亮原 PDF，右侧修订中文。模型 1 / 2 / 3 支持任意兼容 API；已有可用配置时设置默认收起。
+当前源码版本为 **[0.1.0-alpha.54](docs/releases/v0.1.0-alpha.54.md)**。修复升级后旧样式缓存导致原图超大、右侧译文越界的问题。采用三栏阅读工作台：左侧选段落，中间自动定位并高亮原 PDF，右侧修订中文。模型 1 / 2 / 3 支持任意兼容 API；已有可用配置时设置默认收起。
 
 1. 打开 [GitHub 构建列表](https://github.com/alan-hpc/zotero-paper-weave/actions/workflows/build.yml)，选择 main 分支最新通过的构建，在 **Artifacts** 中下载 `paperweave-build` 并解压。下载构建产物需要登录 GitHub；也可按下文从源码构建。
 2. 在 Zotero 中打开「**工具 → 插件 → 齿轮 → 从文件安装插件**」，选择解压后的 `.xpi`。
 3. 重启 Zotero。升级后原有模型配置、译文和人工修订继续保留。
 
-[Releases](https://github.com/alan-hpc/zotero-paper-weave/releases) 当前最新公开安装包为 **alpha.37**，尚未发布 alpha.53 Release。本页使用说明以 alpha.53 为准。Alpha 版本需手动安装升级。
+[Releases](https://github.com/alan-hpc/zotero-paper-weave/releases) 当前最新公开安装包为 **alpha.37**，尚未发布 alpha.54 Release。本页使用说明以 alpha.54 为准。Alpha 版本需手动安装升级。
 
 ## 第一次翻译
 

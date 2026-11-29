@@ -16,6 +16,8 @@ async function moduleFor(file,suffix='') {
   return import(pathToFileURL(output));
 }
 try {
+  const {verifyUIAssets}=await import('./ui-assets-regression.mjs');
+  await verifyUIAssets();
   const {verifyBinaryBoundaries}=await import('./binary-regression.mjs');
   await verifyBinaryBoundaries(moduleFor);
   const {verifyMathPipeline}=await import('./math-regression.mjs');

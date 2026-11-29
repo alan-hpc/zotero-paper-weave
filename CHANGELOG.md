@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-alpha.54
+
+- Fix native upgrade displaying the alpha.53 document with cached alpha.52 styling: the original page escaped its pane, the translation pane overflowed and controls lost their layout. Build one immutable, content/version-bound URL graph for the XHTML document, stylesheet, workbench bundle and controller; bootstrap and the native opener use the same revision. No profile-wide cache deletion is required.
+- Keep singleton discovery compatible with both legacy and fingerprinted workbench documents, including initial navigation and native-window discovery. Preserve PDF export, translation caches, manual revisions, credentials and the current model.
+- Add deterministic resource-graph, exact-URL cache isolation, same-version CSS/script rebuild, bootstrap coherence and fingerprinted-window singleton regressions.
+
 ## 0.1.0-alpha.53
 
 - Adopt the reading workbench: paragraph list, full original-page preview with click-follow/highlights, and editable Chinese; keep generation/retranslation/progress in the bottom dock. Source previews render locally, share same-page work and retain at most three source/hash/geometry-bound images. Cancellation and generation tokens prevent stale page updates.

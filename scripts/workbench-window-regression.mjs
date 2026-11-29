@@ -18,9 +18,10 @@ export async function verifyWorkbenchWindows(moduleFor){
       async paperWeaveBeforeShutdown(){this.saveCount++;}};
     return w;
   }
+  let expectedURL='chrome://paperweave/content/workbench.xhtml';
   const main=()=>({openDialog(url,name,_features,bridge){
-    assert.equal(url,'chrome://paperweave/content/workbench.xhtml');
-    const w=dialog(bridge);w.name=name;created.push(w);return w;
+    assert.equal(url,expectedURL);
+    const w=dialog(bridge);w.name=name;w.location.href=url;created.push(w);return w;
   }});
   try{
     globalThis.Zotero={Item,Prefs:{get:()=>undefined},DataDirectory:{dir:'/mock'},
@@ -91,8 +92,17 @@ export async function verifyWorkbenchWindows(moduleFor){
     assert.equal(loading.focusCount,1);loading.close();
     await b.openWorkbench({openDialog:()=>null},10);
     assert.equal(alerts.at(-1),'无法打开 PaperWeave 工作台。');
+    await b.start({id:'singleton-test',version:'alpha54',rootURI:'file:///addon/',uiRevision:'a1b2c3d4e5f601234567'});
+    expectedURL='chrome://paperweave/content/workbench-a1b2c3d4e5f601234567.xhtml';
     await b.openWorkbench(main(),11);
     assert.equal(created.length,5,'a failed native window open releases the process-wide guard');
+    const hashed=created.at(-1);hashed.name='';hashed.location.href=expectedURL;hashed.document.documentURI=expectedURL;
+    globalThis.Services.wm.getEnumerator=()=>[hashed];
+    globalThis.Zotero.__paperWeaveWorkbenchRegistry=undefined;
+    const cold=await moduleFor('src/controller.ts','hashed-native');controllers.push(cold);
+    await cold.start({id:'singleton-test',version:'alpha54',rootURI:'file:///addon/',uiRevision:'a1b2c3d4e5f601234567'});
+    await cold.openWorkbench(main(),12);
+    assert.equal(created.length,5,'hashed chrome document identity still participates in singleton detection');
   }finally{
     for(const controller of controllers.reverse())await controller.stop();
     for(const [key,value]of saved)if(value===undefined)delete globalThis[key];else globalThis[key]=value;

@@ -3,6 +3,7 @@ import { readFile, writeFile, readdir, mkdir, cp, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { join, relative } from 'node:path';
+import {fingerprintUI} from './ui-assets.mjs';
 
 const pkg = JSON.parse(await readFile('package.json','utf8'));
 const manifest = JSON.parse(await readFile('addon/manifest.json','utf8'));
@@ -15,6 +16,7 @@ await build({ entryPoints:['src/controller.ts'], outfile:join(stage,'controller.
   format:'iife', globalName:'PaperWeaveController', target:'firefox128', legalComments:'eof' });
 await build({ entryPoints:['src/workbench.ts'], outfile:join(stage,'chrome/content/workbench.js'), bundle:true,
   format:'iife', target:'firefox128', legalComments:'eof' });
+await fingerprintUI(stage,pkg.version);
 await cp('LICENSE',join(stage,'LICENSE'));
 await cp('THIRD_PARTY_NOTICES.md',join(stage,'THIRD_PARTY_NOTICES.md'));
 // Include exact dependency licenses for every bundled runtime package.
