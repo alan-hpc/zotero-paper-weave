@@ -28,13 +28,14 @@ export async function verifyUIAssets(){
     assert.notEqual(js.graph.revision,current.graph.revision);
     // Reproduce the upgrade failure: Gecko retains old bytes by chrome URL.
     const canonical='chrome://paperweave/content/workbench.css';
-    const cache=new Map([[canonical,'old two-column stylesheet'],...Object.entries(old.graph.assets).map(([file])=>['chrome://paperweave/content/'+file,'old cached resource'])]);
+    const assetURL=file=>file.startsWith('chrome/content/')?'chrome://paperweave/content/'+file.slice('chrome/content/'.length):'jar:file:///paperweave.xpi!/'+file;
+    const cache=new Map([[canonical,'old two-column stylesheet'],...Object.entries(old.graph.assets).map(([file])=>[assetURL(file),'old cached resource'])]);
     const disk=new Map([[canonical,style]]);
     assert.equal(cache.get(canonical)||disk.get(canonical),'old two-column stylesheet','unchanged chrome URLs can still serve old styling after disk contents change');
     for(const [file,expected]of Object.entries(current.graph.assets)){
       const bytes=await readFile(join(current.path,file));
       assert.equal(createHash('sha256').update(bytes).digest('hex'),expected);
-      assert.equal(cache.has('chrome://paperweave/content/'+file),false,'new resource graph cannot hit an old exact-URL cache');
+      assert.equal(cache.has(assetURL(file)),false,'new resource graph cannot hit an old exact-URL cache');
     }
     const html=await readFile(join(current.path,'chrome/content',current.graph.document),'utf8');
     assert.ok(html.includes(`href="${current.graph.style}"`));assert.ok(html.includes(`src="${current.graph.script}"`));
