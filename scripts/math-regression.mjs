@@ -16,6 +16,7 @@ export async function verifyMathPipeline(moduleFor){
   }
   assert.equal(sourceMathLatex('withj≤huse',{features:[]}),undefined,'prose glued to an expression must not become a math label');
   assert.equal(sourceMathLatex('a b c d',{features:['stacked-layout']}),undefined,'unknown matrix/fraction geometry must not be guessed');
+  assert.equal(sourceMathLatex('x _{i,}_{1}',{features:['scripts']}),'x _{i,1}','merge explicitly comma-separated pieces of one subscript');
   const context='A detailed scientific paragraph establishes the variables and explains the result: ';
   const leaf=(text,x,y,style={},size=10)=>({text,style,anchor:{textMap:JSON.stringify([[0,0,x,y,x+[...text].filter(c=>! /\s/u.test(c)).length*size*.5,y+size*.86,...[...text].filter(c=>! /\s/u.test(c)).map(()=>size*.5)]])}});
   const scenarios=[
@@ -106,6 +107,22 @@ export async function verifyMathPipeline(moduleFor){
   const unsupported={...block,source:unsupportedSource,translation:'使用 ∑x。',mathSpans:[span(unsupportedSource,'∑x')],translationNeedsRefresh:false};
   assert.equal(inlineMathPlan(unsupported).uncertainInline,true);
   assert.equal(visionNeedsReview(unsupported),true,'unsupported source math is eligible for vision before a PDF is generated');
+  const heading='4.2.2.Top-k',savedHeading={...block,kind:'heading',source:heading,translation:heading,edited:true,translationNeedsRefresh:true,
+    mathSpans:[span(heading,'4.2'),span(heading,'2',4),span(heading,'-k')].map(s=>({...s,features:['italic-math']}))};
+  const titlePlan=inlineMathPlan(savedHeading);
+  assert.equal(titlePlan.needsReview,false);assert.equal(titlePlan.rewritten.text,'4.2.2. Top-k');
+  assert.equal(savedHeading.translation,heading,'normalizing heading layout does not replace the saved revision');
+  const genuineHeading='4.2.2. Compare Top-k and R_{1}',genuine={...savedHeading,source:genuineHeading,translation:genuineHeading,
+    mathSpans:[savedHeading.mathSpans[0],span(genuineHeading,'R_{1}')]};
+  assert.match(inlineMathPlan(genuine).rewritten.text,/\\\(R_\{1\}\\\)/u,'real formulas remain intact in a numbered heading');
+  const editedUnsupported={...unsupported,edited:true,translationMathRefs:[{sourceIndex:0,start:3,end:5}]};
+  assert.equal(editedUnsupported.translation.slice(3,5),'∑x');
+  const editedPlan=inlineMathPlan(editedUnsupported);
+  assert.equal(editedPlan.needsReview,false);
+  assert.equal(editedPlan.originals.get('\uE000PWMS0\uE001').crop.pageIndex,0,'a bound, precise source formula can accompany edited Chinese');
+  assert.equal(inlineMathPlan({...editedUnsupported,translationMathRefs:[]}).needsReview,true,'unbound formulas still require reliable correspondence');
+  const crowdedRevision={...editedUnsupported,mathSpans:[editedUnsupported.mathSpans[0],{...editedUnsupported.mathSpans[0],rects:[[0,181,640,200,660]]}]};
+  assert.equal(inlineMathPlan(crowdedRevision).originals.size,0,'a crowded crop must not copy fragments of a neighboring formula');
   const brokenTex={...unsupported,mathSpans:[],translation:String.raw`错误的 \(\frac{x}{\)`,translationNeedsRefresh:false};
   assert.equal(inlineMathPlan(brokenTex).needsReview,true,'invalid saved TeX is preflighted before PDF layout');
   assert.equal(inlineMathPlan(brokenTex).latexIssues.length,1);

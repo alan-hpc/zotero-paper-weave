@@ -1,5 +1,6 @@
 import {automaticOriginalMatches,blockInputKey,Block,Project,now} from './model';
-import {activateVision,visionMatches,visionNeedsReview,VisionMode,VisionRecord} from './vision';
+import {activateVision,retryAuditedOriginal,retryLegacySplitDecimal,sourceNeedsVision,visionMatches,visionNeedsReview,VisionMode,VisionRecord} from './vision';
+import {sourceAuditFinding} from './sourceAudit';
 import {TranslationProtectionError} from './provider';
 
 interface RecoveryOperations {
@@ -16,14 +17,18 @@ export async function completeAutomaticReview(project:Project,b:Block,ops:Recove
   signal.throwIfAborted();
   if(b.edited)return 'manual';
   const preserved=automaticOriginalMatches(project,b);
-  if(preserved&&(!ops.recoverFormulas||b.automaticOriginal!.recoveryVersion===2))return 'original';
-  if(ops.recoverFormulas&&await ops.recoverFormulas(preserved?'complete':'reuse'))return 'translated';
-  if(preserved){b.automaticOriginal!.recoveryVersion=2;await ops.save();return 'original';}
+  const retryDecimal=preserved&&retryLegacySplitDecimal(project,b);
+  if(!retryDecimal&&!(preserved&&retryAuditedOriginal(b))){
+    if(preserved&&(!ops.recoverFormulas||b.automaticOriginal!.recoveryVersion===2))return 'original';
+    if(ops.recoverFormulas&&(preserved||!sourceNeedsVision(b))&&await ops.recoverFormulas(preserved?'complete':'reuse'))return 'translated';
+    if(preserved){b.automaticOriginal!.recoveryVersion=2;await ops.save();return 'original';}
+  }
   const evidence=new Set<string>(),reasons:string[]=[];
   for(const mode of ['paragraph','context'] as const){
     signal.throwIfAborted();
     try{
-      const v=mode==='paragraph'&&b.vision?.active&&visionMatches(project,b)?b.vision:await ops.recognize(mode);
+      const cached=b.vision;
+      const v=mode==='paragraph'&&cached&&(cached.active&&visionMatches(project,b)||retryDecimal&&cached.status==='ready')?cached:await ops.recognize(mode);
       signal.throwIfAborted();
       if(!visionMatches(project,b)||b.vision!==v)throw new Error('自动恢复的识别结果与当前论文不匹配。');
       v.imageFingerprints.forEach(s=>evidence.add(s));
@@ -45,7 +50,8 @@ export async function completeAutomaticReview(project:Project,b:Block,ops:Recove
   signal.throwIfAborted();
   if(!evidence.size)throw new Error('自动恢复缺少与原文绑定的图片证据，已保留进度。');
   b.automaticOriginal={version:1,recoveryVersion:2,libraryID:project.source.libraryID,sourceKey:project.source.key,sourceHash:project.source.hash,inputKey:blockInputKey(b),
-    reason:[...new Set(reasons)].join('；').slice(0,1500)||'两轮自动识别仍无法确认内容。',at:now(),model:ops.model||b.vision?.model||'',evidence:[...evidence].slice(0,12)};
+    reason:[...new Set(reasons)].join('；').slice(0,1500)||'两轮自动识别仍无法确认内容。',at:now(),model:ops.model||b.vision?.model||'',evidence:[...evidence].slice(0,12),
+    ...(sourceAuditFinding(b)?{sourceAuditKey:b.sourceAudit!.inputKey}:{})};
   // Old Chinese and diagnostics remain editable. Do not call an uncertain
   // transcription approved, clear failures, or relabel the canonical source.
   await ops.save();return 'original';

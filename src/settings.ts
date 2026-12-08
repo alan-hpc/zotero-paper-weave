@@ -40,5 +40,6 @@ export function resolveSettings(value:Settings):Settings&{routing:ModelRouting} 
     deepseek:profile(saved?.deepseek,previous==='deepseek'?legacy:fresh||saved?empty:DEEPSEEK_DEFAULT),
     custom:profile(saved?.custom,previous==='custom'?legacy:empty)
   };
-  return {...routing[primary],prompt:typeof value.prompt==='string'?value.prompt:'',routing,visionBeforeReview:value.visionBeforeReview===true};
+  return {...routing[primary],prompt:typeof value.prompt==='string'?value.prompt:'',routing,visionBeforeReview:value.visionBeforeReview===true,
+    sourceAuditBeforeReview:value.sourceAuditBeforeReview===true};
 }

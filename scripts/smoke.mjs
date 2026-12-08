@@ -5,7 +5,7 @@ import { readFile, writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, PDFRawStream, StandardFonts, decodePDFRawStream, rgb } from 'pdf-lib';
 import {binaryBoundaryFixture} from './binary-fixture.mjs';
 
 const slotEcho=p=>({translation:p.paragraph});
@@ -368,6 +368,30 @@ try {
     {text:'快速路径。人工保留的译文。',ranges:[{start:0,end:5}],removed:4,marker:'•'});
   assert.equal(withoutListMarkers('• • unchanged').text,'unchanged');
   assert.equal(listText({kind:'body',source:'Plain paragraph'},'• keep literal text').text,'• keep literal text');
+  {
+    const {canTranslate,validateProject}=await moduleFor('src/model.ts');
+    const {applyProseGroups}=await moduleFor('src/proseGroups.ts');
+    const {listInfo}=await moduleFor('src/lists.ts');
+    const {Provider,prepareTranslation}=await moduleFor('src/provider.ts');
+    const signal=new AbortController().signal;
+    const marker={id:'b424.1',kind:'body',sourceType:'listitem',source:'• ',list:{marker:'•',depth:0,ordered:false},rects:[[0,77.74,461.41,84.18,472.31]],translation:'',edited:false};
+    const prose={id:'b425',kind:'body',sourceType:'paragraph',source:'A readable adjacent list item.',rects:[[0,84.18,461.41,534.73,472.31]],translation:'已有人工译文。',edited:true};
+    const unrelated={id:'b426',kind:'body',sourceType:'paragraph',source:'Another paragraph on a different line.',rects:[[0,62,400,535,441]],translation:'',edited:false};
+    const isolated={...marker,id:'b426.0',rects:[[0,77,490,84,501]]};
+    const project={...listProject,blocks:[marker,prose,isolated,unrelated]};
+    assert.equal(prepareTranslation(marker,project).paragraph,'','the old input produced a request with empty prose');
+    assert.equal(applyProseGroups(project).changed,true);
+    assert.equal(canTranslate(marker),false);assert.equal(canTranslate(isolated),false);
+    assert.deepEqual(listInfo(prose),marker.list);assert.equal(listInfo(unrelated),undefined);
+    assert.equal(prose.translation,'已有人工译文。');
+    assert.equal(applyProseGroups(project).changed,false,'list recovery is idempotent');
+    validateProject(project);
+    const client=new Provider({baseURL:'http://127.0.0.1:1/v1',model:'offline',prompt:''},'',signal);
+    await assert.rejects(client.translate(marker,project),/b424\.1 没有可翻译的正文/u);
+    prose.rects=[[0,250,461.41,534.73,472.31]];
+    assert.equal(applyProseGroups(project).changed,true);assert.equal(listInfo(prose),undefined,'moving to another column drops the association');
+    assert.equal(canTranslate({...marker,translation:'用户自己补充的内容。',edited:true}),true);
+  }
   console.log('PASS list extraction and legacy cache repair: single markers, ordered starts, bold offsets and manual edits');
 
   const {legacyInlineSource,inlineMathText}=await moduleFor('src/inlineMath.ts');
@@ -410,7 +434,7 @@ try {
   assert.ok(vectorOps.filter(op=>op.endsWith(' cm')).every(op=>Math.abs(Number(op.split(' ')[0]))<.1),'TeX design units must map to PDF points');
   console.log('PASS LaTeX: multi-letter scripts, hard hyphen recovery, legacy edits, currency, vectors, fractions and matrices');
 
-  const {graphicGroups}=await moduleFor('src/graphics.ts');
+  const {graphicGroups,graphicCropBox}=await moduleFor('src/graphics.ts');
   const graphicBlock=(id,kind,box,source='',extra={})=>({id,kind,rects:[box],source,translation:'',edited:false,...extra});
   const graphicsFixture={pages:[{viewRect:[0,0,612,842]}],blocks:[
     graphicBlock('fa','figure',[0,40,610,260,780]),
@@ -463,6 +487,51 @@ try {
   assert.ok(recoveredFigures[2].box.top<350,'real prose bounds the crop despite stale auxiliary rectangles');
   assert.ok(!recoveredFigures.flatMap(g=>g.blockIDs).includes('stale-label'));
   console.log('PASS graphic recovery: absent image nodes, distinct figures, stale auxiliary boxes and prose boundaries');
+
+  const minimaxFigure={pages:[{viewRect:[0,0,595.276,841.89]}],blocks:[
+    graphicBlock('b2','body',[0,62.36,372.81,532.91,512.81],'Abstract.'),
+    graphicBlock('b3','figure',[0,74.127,148.079,521.14557,360.155585]),
+    graphicBlock('b4','caption',[0,62.36,98.81,532.91,136.81],'Figure 1 | Overview of MSA2.'),
+    graphicBlock('b6','keep',[0,9.92,251.025,155.05144,1044.50498],'Rotated preprint identifier.',{sourceFlowClass:'excluded'})
+  ]};
+  const figureCrop=project=>{
+    const groups=graphicGroups(project);
+    assert.equal(groups.length,1);
+    return graphicCropBox(groups[0],groups,{left:0,bottom:0,right:595.276,top:841.89});
+  };
+  const full=figureCrop(minimaxFigure);
+  assert.ok(full.top>=360.155585&&full.top<372.81,'the crop contains both original panels and stops below the abstract');
+  assert.ok(full.bottom<=98.81,'keep the complete English caption');
+  const captionOnly=structuredClone(minimaxFigure);
+  captionOnly.blocks=captionOnly.blocks.filter(block=>block.id!=='b3');
+  assert.equal(figureCrop(captionOnly).top,full.top,'reject an off-page margin rectangle even without a core');
+  captionOnly.blocks.at(-1).rects=[[0,9.92,251.025,155.05144,800]];
+  assert.equal(figureCrop(captionOnly).top,full.top,'reject an in-page vertical margin label');
+  const closeBoundary=structuredClone(minimaxFigure);
+  closeBoundary.blocks[0].rects=[[0,62.36,364,532.91,512.81]];
+  assert.equal(figureCrop(closeBoundary).top,363.155585,'clearance must not cut a core near legitimate prose');
+  console.log('PASS MiniMax figure crop: complete panels and caption, margin labels excluded, nearby prose respected');
+
+  const mixedFigure={source:{title:'Repeated paper title'},pages:[{}, {viewRect:[0,0,595,842]}],blocks:[
+    graphicBlock('header','caption',[1,142,777,453,786],'Repeated paper title'),
+    graphicBlock('panel','figure',[1,69,491,527,747]),
+    graphicBlock('legend','caption',[1,100,621,327,627],'(b) Vector accumulation'),
+    graphicBlock('table-fragment','table',[1,100,490,487,613],'Layout cells'),
+    graphicBlock('panel-note','caption',[1,100,479,329,485],'Colored cells.'),
+    graphicBlock('caption','body',[1,62,411,534,463],'Figure 12 | Backward pipeline.',{translation:'已保存的修订',edited:true}),
+    graphicBlock('narrative','body',[1,62,320,534,390],'Figure 12 shows a two-stage pipeline.')
+  ]};
+  const {applyGraphicRegions:repairGraphics}=await moduleFor('src/graphics.ts','-repair-caption');
+  const repaired=repairGraphics(mixedFigure);
+  assert.equal(repaired.groups.length,1);
+  assert.deepEqual(repaired.groups[0].blockIDs,['panel','legend','table-fragment','panel-note','caption']);
+  assert.equal(repaired.groups[0].box.top,747);assert.equal(repaired.groups[0].box.bottom,411);
+  assert.equal(mixedFigure.blocks[5].kind,'caption');assert.equal(mixedFigure.blocks[5].translation,'已保存的修订');
+  assert.equal(mixedFigure.blocks[6].kind,'body');assert.equal(repairGraphics(mixedFigure).changed,false);
+  const manualCaption=structuredClone(mixedFigure);
+  Object.assign(manualCaption.blocks[5],{kind:'body',kindEdited:true});repairGraphics(manualCaption);
+  assert.equal(manualCaption.blocks[5].kind,'body');assert.equal(manualCaption.blocks[5].originalGraphic,undefined);
+  console.log('PASS mixed figure captions: legacy pipe separators, full region, no repeated header or narrative, manual overrides');
 
   const {formatDuration,requestProgressText}=await moduleFor('src/progress.ts');
   assert.equal(formatDuration(65000),'1 分 5 秒');
@@ -539,7 +608,6 @@ try {
     classList:{toggle(){},add(){}},addEventListener(name,listener){this.listeners.set(name,listener);},replaceChildren(){this.children=[];},append(...nodes){this.children.push(...nodes);},appendChild(node){this.children.push(node);return node;},
     insertBefore(node,before){this.children=this.children.filter(child=>child!==node);const index=this.children.indexOf(before);this.children.splice(index<0?this.children.length:index,0,node);return node;}});
   const elements=new Map([...markup.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],uiElement()]));
-  elements.get('filter').value='all';
   const events=new Map();let queries=0;
   const uiDocument={readyState:'loading',createElement:uiElement,getElementsByTagName:()=>[],getElementById:id=>{queries++;return elements.get(id)||null;},body:{classList:{toggle(){}}}};
   let finishProject;
@@ -771,15 +839,15 @@ try {
   assert.equal(cachedSourceReads,4,'uncertain recognition completes automatically using explicit source preservation');
   assert.equal(primaryReview.translation,'旧译文使用 ∑x。');assert.equal(primaryReview.vision.active,false);
   assert.ok(primaryReview.automaticOriginal);assert.match(primaryReview.automaticOriginal.reason,/Check the summation boundary/u);
-  assert.match(elements.get('status').textContent,/PDF 已生成.*保留原文图像/);
+  assert.match(elements.get('status').textContent,/已生成双语 PDF.*保留原文图像/);
   assert.equal(automaticAttachments,2,'both successful repair and uncertain source preservation produce real attachments');
   assert.ok(latestAutomaticPDF.length>1000);
   const explicitVisionBefore=visionCalls;
   elements.get('start').listeners.get('click')();await waitAutomaticTask();
   assert.equal(visionCalls,explicitVisionBefore,'completed automatic decisions do not repeat paid image attempts');
   assert.equal(cachedSourceReads,5,'preserved regions render again without human confirmation');
-  elements.get('filter').value='all';elements.get('filter').listeners.get('change')();
-  elements.get('block-list').children[loadedProject.blocks.indexOf(primaryReview)].listeners.get('click')();
+  elements.get('filter-all').listeners.get('click')();await waitAutomaticTask();
+  elements.get('block-list').children.find(row=>row.getAttribute('data-block-id')===primaryReview.id).listeners.get('click')();
   elements.get('vision-apply').listeners.get('click')();await waitAutomaticTask();
   assert.equal(primaryReview.vision.active,true);assert.equal(primaryReview.automaticOriginal,undefined);
   elements.get('start').listeners.get('click')();await waitAutomaticTask();
@@ -787,6 +855,39 @@ try {
   assert.equal(primaryReview.translationVisionKey,primaryReview.vision.cacheKey);assert.equal(cachedSourceReads,6);
   assert.equal(primaryReview.vision.issues.length,1,'optional adoption retains provenance');
   console.log('PASS automatic primary workflow: cached repair, bounded uncertainty recovery, explicit source preservation, PDF completion without confirmation, cached resume and optional manual editing');
+
+  resetPrimaryReview();
+  Object.assign(primaryReview,{source:'The scheduler runs onchip at O.8 GHz.',translation:'之前的译文。',mathSpans:[]});
+  const auditCalls=[],reply=value=>({ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(value)}}]})});
+  uiContext.fetch=async(_url,options)=>{
+    const content=JSON.parse(options.body).messages[1].content;
+    if(Array.isArray(content)){
+      const payload=JSON.parse(content[0].text);
+      assert.equal(payload.block_id,primaryReview.id);
+      auditCalls.push(payload.approximate_text?'image':'independent image');
+      return reply({block_id:payload.block_id,kind:'body',source_text:'The scheduler runs on chip at 0.8 GHz.',uncertain:false,issues:[]});
+    }
+    const payload=JSON.parse(content);
+    if(payload.task==='Identify suspicious extraction in English PDF paragraphs.'){
+      auditCalls.push('audit');assert.ok(payload.paragraphs.every(p=>p.block_id!==loadedProject.blocks[0].id));
+      return reply({findings:[{block_id:primaryReview.id,evidence:'onchip at O.8',reason:'Joined word and damaged digit.'}]});
+    }
+    auditCalls.push('translate');assert.match(payload.paragraph,/runs on chip at 0\.8 GHz/u);
+    return reply({translation:'调度器在芯片上以 0.8 GHz 运行。'});
+  };
+  elements.get('vision-before-review').checked=false;
+  elements.get('source-audit-before-review').checked=true;
+  const attachmentsBeforeAudit=automaticAttachments;
+  elements.get('start').listeners.get('click')();await waitAutomaticTask();
+  assert.deepEqual(auditCalls,['audit','image','independent image','translate']);
+  assert.equal(primaryReview.translation,'调度器在芯片上以 0.8 GHz 运行。');
+  assert.equal(storedUISettings.sourceAuditBeforeReview,true);
+  assert.equal(automaticAttachments,attachmentsBeforeAudit+1);
+  elements.get('start').listeners.get('click')();await waitAutomaticTask();
+  assert.equal(automaticAttachments,attachmentsBeforeAudit+2);assert.equal(auditCalls.length,4);
+  elements.get('source-audit-before-review').checked=false;
+  elements.get('vision-before-review').checked=true;
+  console.log('PASS full-text extraction audit: cached text screening, independent image reads, scoped translation and a real bilingual PDF');
 
   const routeRequests=[];
   uiContext.fetch=async(url,options)=>{
@@ -863,15 +964,16 @@ try {
   prepareFailure();holdRecognition=true;
   elements.get('start').listeners.get('click')();await waitAutomaticTask();
   assert.equal(cachedSourceReads,beforeAutoRecovery+2);assert.equal(primaryReview.translation,'');assert.ok(primaryReview.translationFailure);assert.ok(primaryReview.automaticOriginal);
-  assert.match(elements.get('status').textContent,/PDF 已生成.*无需逐段确认/);
+  assert.match(elements.get('status').textContent,/已生成双语 PDF.*无需逐段确认/);
   const beforeHold=[badDrafts,recoverImages,recoveredDrafts];
   elements.get('start').listeners.get('click')();await waitAutomaticTask();
   assert.deepEqual([badDrafts,recoverImages,recoveredDrafts],beforeHold,'automatic source preservation does not repeat paid model attempts');
-  assert.match(elements.get('status').textContent,/PDF 已生成.*无需逐段确认/);
+  assert.match(elements.get('status').textContent,/已生成双语 PDF.*无需逐段确认/);
   console.log('PASS failed-paragraph recovery: persisted validation state, opt-in vision after rejection, successful continuation, automatic completion with uncertain source preservation and no repeated requests');
 
   prepareFailure();holdRecognition=false;
-  elements.get('filter').value='all';elements.get('filter').listeners.get('change')();elements.get('block-list').children[loadedProject.blocks.indexOf(primaryReview)].listeners.get('click')();
+  elements.get('filter-all').listeners.get('click')();await waitAutomaticTask();
+  elements.get('block-list').children.find(row=>row.getAttribute('data-block-id')===primaryReview.id).listeners.get('click')();
   let selectedRetries=0;
   uiContext.fetch=async()=>{selectedRetries++;return{ok:true,json:async()=>({choices:[{message:{content:JSON.stringify({translation:'省略了所有保护项。'})}}]})};};
   elements.get('retranslate').listeners.get('click')();await waitAutomaticTask();
@@ -995,16 +1097,33 @@ try {
   const {auditRenderCoverage}=await moduleFor('src/render.ts','-audit');
   assert.throws(()=>auditRenderCoverage(project,placements.filter(p=>p.blockID!=='b15')),/缺少区域/,'missing translated content fails before attachment');
   assert.throws(()=>auditRenderCoverage(project,placements.map(p=>p.blockID==='b15'?{...p,inlineMathSources:[0,0]}:p)),/出现次数/,'duplicated original formulas fail the final output audit');
+  assert.throws(()=>auditRenderCoverage(project,placements.filter(p=>p!==graphic)),/图表缺失/,'non-translatable figures still need a placement');
+  for(const p of [graphic,formula,automaticallyPreserved,placements.find(p=>p.blockID==='b9')]){
+    const clipped={...p,sourceBox:{...p.sourceBox,top:(p.sourceBox.top+p.sourceBox.bottom)/2}};
+    assert.throws(()=>auditRenderCoverage(project,placements.map(v=>v===p?clipped:v)),/裁切不完整/,'all visible source regions must be complete');
+  }
+  const preceding=placements[placements.indexOf(graphic)-1];
+  const overlapping={...graphic,y:preceding.y-graphic.height+1};
+  assert.throws(()=>auditRenderCoverage(project,placements.map(p=>p===graphic?overlapping:p)),/重叠/,'PDF export rejects overlap before replacing the attachment');
+  const graphicStream=rendered.getPage(graphic.pageIndex).node.Contents().asArray()
+    .map(ref=>rendered.context.lookup(ref,PDFRawStream)).map(stream=>Buffer.from(decodePDFRawStream(stream).decode()).toString()).join('\n');
+  const clipCommands=[...graphicStream.matchAll(/([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re\nW\nn/gu)];
+  assert.ok(clipCommands.some(m=>[graphic.x,graphic.y,graphic.width,graphic.height].every((n,i)=>Math.abs(n-Number(m[i+1]))<.001)),
+    'the saved PDF uses the same complete clip rectangle as the placement audit');
   const stacked={...project,blocks:[
+    block('above-eq12','The nearby prose wraps to a short line on the left of the first equation.','正文的最后一行在公式左侧。','body',[[0,42,424,550,450]]),
     {id:'eq12',kind:'math',source:'D = 1 (12)',translation:'',edited:false,rects:[[0,160,396.96,525.4,426.06]]},
     {id:'eq13',kind:'math',source:'K = 1 (13)',translation:'',edited:false,rects:[[0,214,381.45,525.4,392.76]]},
     {id:'eq14',kind:'math',source:'W = 1 (14)',translation:'',edited:false,rects:[[0,211,367.5,525.4,378.81]]}
   ]},stackedPlacements=[];
   await render(stacked,sourceBytes,fontBytes,false,new AbortController().signal,()=>{},{monoFontBytes:monoBytes,onPlacement:p=>stackedPlacements.push(p)});
-  for(const [i,p]of stackedPlacements.entries()){
-    const rect=stacked.blocks[i].rects[0];
+  const equations=stackedPlacements.filter(p=>p.kind==='formula');
+  assert.equal(equations[0].sourceBox.left,160,'an overlapping prose boundary cannot expand a formula into the preceding line');
+  assert.ok(equations[0].sourceBox.right>=550,'the same crop still preserves equation numbers at the right edge');
+  for(const [i,p]of equations.entries()){
+    const rect=stacked.blocks[i+1].rects[0];
     assert.ok(p.sourceBox.bottom<=rect[2]&&p.sourceBox.top>=rect[4],'formula crops retain every source glyph and equation number');
-    if(i)assert.ok(stackedPlacements[i-1].sourceBox.bottom>=p.sourceBox.top,'closely stacked equations never share crop pixels');
+    if(i)assert.ok(equations[i-1].sourceBox.bottom>=p.sourceBox.top,'closely stacked equations never share crop pixels');
   }
   console.log('PASS close formula crops: no adjacent-equation fragments and complete source boxes');
   const divider=LAYOUT.margin+(LAYOUT.width-2*LAYOUT.margin)*.6;

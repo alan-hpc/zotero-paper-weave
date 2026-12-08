@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.1.0-alpha.62
+
+- Recognize numbered captions with pipe separators in older projects and join overlapping figure and table fragments without including repeated page headers.
+- Keep section numbering and Top-k/Top-p headings as text. Retain saved revisions and draw precisely bound original formulas inline when linear TeX cannot represent them. Report remaining export fallbacks alongside successful output.
+
+## 0.1.0-alpha.61
+
+- Use the same page-bound crop rule for original figures, tables, algorithms, equations and paragraphs. Check that original regions and captions are complete on the correct source page and that translation placements do not overlap before saving the attachment.
+- Run the full offline regression suite before packaging locally or in CI.
+
+## 0.1.0-alpha.60
+
+- Keep complete figure panels and English captions in bilingual PDFs. Bound figure recovery above the detected graphic and ignore invalid or rotated margin metadata when looking for the preceding text boundary.
+
+## 0.1.0-alpha.59
+
+- Reconnect isolated list markers to the adjacent same-line prose using source geometry. Skip marker-only blocks in translation and restore the list marker during PDF layout, including cached projects.
+- Reject empty paragraphs before invoking Codex and show the failed request and known proxy response error in the workbench.
+
+## 0.1.0-alpha.58
+
+- Replace original-preview zoom and region-type dropdowns with in-pane controls so option text stays within its column. Keep the selected source page and highlight when changing zoom.
+
+## 0.1.0-alpha.57
+
+- Replace the paragraph filter popup with buttons contained inside the sidebar. Open new workbenches on the first review item when available, show a review count, and put review items first in the full list.
+- Keep the selected paragraph, original preview and translation in sync when changing filters. Include paragraphs saved as original images in the review list and update the count after a manual revision.
+
+## 0.1.0-alpha.56
+
+- Add optional model screening of extracted body text and headings before PDF generation. Only use grounded findings to select source regions for image review. Save completed screening batches and preserve manual revisions.
+- Independently reread the source image when a suspected extraction defect changes the recognized wording or numbers. Only use agreeing readings to repair the translation. Keep uncertain regions in the original and reuse completed work when regenerating.
+- Add text screening support to the bundled Codex proxy. Update the proxy script for this option when using local Codex.
+
+## 0.1.0-alpha.55
+
+- Send suspected split decimals such as `1 .5` to the existing automatic image review. Accept corrected decimals only when their exact digits and all surrounding numeric occurrences align with the PDF extraction.
+- Recheck older original-only results caused by this decimal mismatch. Preserve manual revisions, reuse completed image checks after interruption, and keep strict numeric checks for other mismatches.
+
 ## 0.1.0-alpha.54
 
 - Fix native upgrade displaying the alpha.53 document with cached alpha.52 styling: the original page escaped its pane, the translation pane overflowed and controls lost their layout. Build one immutable, content/version-bound URL graph for the XHTML document, stylesheet, workbench bundle and controller; bootstrap and the native opener use the same revision. No profile-wide cache deletion is required.

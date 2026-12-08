@@ -99,7 +99,8 @@ export function settings(): Settings {
   return resolveSettings({
     baseURL: Zotero.Prefs.get(pref + 'baseURL', true) || '',
     model: Zotero.Prefs.get(pref + 'model', true) || '',
-    prompt: Zotero.Prefs.get(pref + 'prompt', true) || '',routing,visionBeforeReview:Zotero.Prefs.get(pref+'visionBeforeReview',true)===true
+    prompt: Zotero.Prefs.get(pref + 'prompt', true) || '',routing,visionBeforeReview:Zotero.Prefs.get(pref+'visionBeforeReview',true)===true,
+    sourceAuditBeforeReview:Zotero.Prefs.get(pref+'sourceAuditBeforeReview',true)===true
   });
 }
 function logins(base: string,name?:ProviderName): any[] { return Services.logins.findLogins(origin, null, realm(base,name)); }
@@ -137,6 +138,7 @@ export async function saveSettings(value: Settings, key: string|Partial<Record<P
   for (const name of ['baseURL','model','prompt'] as const) Zotero.Prefs.set(pref + name, resolved[name].trim(), true);
   Zotero.Prefs.set(pref+'routing',JSON.stringify(routing),true);
   Zotero.Prefs.set(pref+'visionBeforeReview',resolved.visionBeforeReview===true,true);
+  Zotero.Prefs.set(pref+'sourceAuditBeforeReview',resolved.sourceAuditBeforeReview===true,true);
 }
 async function ensureDir() { await IOUtils.makeDirectory(directory(), { ignoreExisting: true, permissions: 0o700 }); }
 function projectPath(item: any, hash: string) {

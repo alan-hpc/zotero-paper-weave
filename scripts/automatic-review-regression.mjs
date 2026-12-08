@@ -37,6 +37,66 @@ export async function verifyAutomaticReview(moduleFor){
 
   p=make();b=p.blocks[0];uncertain=false;calls=0;
   assert.equal(await completeAutomaticReview(p,b,ops,signal),'translated');assert.equal(calls,1);assert.equal(b.automaticOriginal,undefined);
+
+  p=make();b=p.blocks[0];b.source='MFlashKV delivers1 .5–1.8× the throughput at 48–52% lower latency.';
+  b.mathSpans=[];b.translationNeedsRefresh=false;
+  assert.ok(vision.visionNeedsReview(b),'a split decimal enters review without a flagged formula');
+  const numberImages=vision.visionCrops(p,b).map(r=>({...r,dataURL:png,fingerprint:vision.visionFingerprint(png)}));
+  const decimalSource=String.raw`MFlashKV delivers \(1.5\text{–}1.8\times\) the throughput at 48–52% lower latency.`;
+  let decimalReads=0;
+  const rereadDecimal=()=>vision.recognizeVision({json:async()=>{
+    decimalReads++;return{block_id:b.id,kind:'body',source_text:decimalSource,uncertain:false,issues:[]};
+  }},settings,p,b,numberImages,signal);
+  const numericIssue='识别中的数字或编号与本地提取不同（缺少：1、5；多出：1.5），请对照原图核对。';
+  b.vision={...await rereadDecimal(),recognitionVersion:5,status:'review',issues:[numericIssue]};
+  b.automaticOriginal={version:1,recoveryVersion:2,libraryID:p.source.libraryID,sourceKey:p.source.key,sourceHash:p.source.hash,
+    inputKey:blockInputKey(b),reason:numericIssue,at:new Date().toISOString(),model:settings.model,evidence:[numberImages[0].fingerprint]};
+  decimalReads=0;
+  assert.ok(vision.retryLegacySplitDecimal(p,b));
+  const legacy=structuredClone(p);
+  const oldSource=b.source;
+  const {recordTranslation}=await moduleFor('src/provider.ts');
+  const translateDecimal=async()=>recordTranslation(b,{text:'MFlashKV 的吞吐量达到 1.5–1.8 倍，延迟降低 48–52%。',boldRanges:[]},settings);
+  assert.equal(await completeAutomaticReview(p,b,{...ops,
+    recognize:async()=>b.vision=await rereadDecimal(),
+    translate:translateDecimal
+  },signal),'translated');
+  assert.equal(decimalReads,1,'a corrected reading passes on the first image request');
+  assert.equal(b.source,oldSource,'canonical PDF extraction is preserved');
+  assert.equal(b.vision.active,true);assert.equal(b.vision.status,'ready');assert.equal(b.automaticOriginal,undefined);
+  assert.equal(vision.visionNeedsReview(b),false);validateProject(p);
+  const savedReading={...b.vision,active:false};
+  p=legacy;b=p.blocks[0];b.vision=savedReading;
+  assert.equal(await completeAutomaticReview(p,b,{...ops,
+    recognize:async()=>{throw new Error('A completed image read should be reused after interruption');},
+    translate:translateDecimal
+  },signal),'translated');
+
+  const {auditSource,pendingSourceAudit,sourceAuditFinding}=await moduleFor('src/sourceAudit.ts');
+  p=make();b=p.blocks[0];b.source='The scheduler runs onGPU at O.8 GHz.';b.mathSpans=[];b.translationNeedsRefresh=false;
+  const finding={block_id:b.id,evidence:'onGPU at O.8',reason:'Joined word and likely damaged digit.'};
+  await assert.rejects(auditSource({json:async()=>({findings:[{...finding,evidence:'invented quote'}]})},
+    pendingSourceAudit(p),signal,()=>{},async()=>{}),/未对应/u);
+  assert.equal(b.sourceAudit,undefined);
+  await auditSource({json:async()=>({findings:[finding]})},pendingSourceAudit(p),signal,()=>{},async()=>{saves++;});
+  assert.equal(pendingSourceAudit(p).length,0);assert.equal(sourceAuditFinding(b).evidence,finding.evidence);
+  const auditImages=vision.visionCrops(p,b).map(r=>({...r,dataURL:png,fingerprint:vision.visionFingerprint(png)}));
+  const correction='The scheduler runs on GPU at 0.8 GHz.';
+  const readCorrected=agree=>{
+    let reads=0;
+    return vision.recognizeVision({json:async(_prompt,payload)=>{
+      reads++;
+      if(reads===1)assert.deepEqual(payload.suspected_extraction_error,{evidence:finding.evidence,reason:finding.reason});
+      else{assert.equal(reads,2);assert.equal(payload.approximate_text,'');assert.equal(payload.suspected_extraction_error,undefined);}
+      const source_text=reads===1?correction:correction.replace('0.8',agree?String.raw`\(0.8\)`:'0.9');
+      return{block_id:b.id,kind:'body',source_text,uncertain:false,issues:[]};
+    }},settings,p,b,auditImages,signal);
+  };
+  const disputed=await readCorrected(false);assert.equal(disputed.status,'review');assert.match(disputed.issues.join(' '),/独立读图/u);
+  assert.equal(b.translation,'保存的旧译文。');
+  b.vision=await readCorrected(true);assert.equal(b.vision.status,'ready','two agreeing image reads can correct a genuinely wrong extracted digit');
+  b.source+=' New text.';assert.equal(sourceAuditFinding(b),undefined);assert.equal(pendingSourceAudit(p).length,1);
+
   for(const error of [new Error('disk write failed'),Object.assign(new Error('offline'),{code:'ECONNRESET'}),Object.assign(new Error('HTTP 401'),{status:401})]){
     p=make();b=p.blocks[0];
     await assert.rejects(completeAutomaticReview(p,b,{...ops,recognize:async()=>{throw error;}},signal),e=>e===error);

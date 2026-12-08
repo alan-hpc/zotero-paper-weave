@@ -1,6 +1,5 @@
 import type { Block, Project, Rect } from './model';
-
-export interface GraphicBox {left:number;bottom:number;right:number;top:number}
+import {sourceCrop,unionBox as union,type SourceBox as GraphicBox} from './sourceBounds';
 export interface GraphicGroup {
   anchorID:string;blockIDs:string[];sourcePage:number;box:GraphicBox;
   family:'figure'|'table'|'caption'|'algorithm';label?:string;
@@ -8,7 +7,7 @@ export interface GraphicGroup {
 /** Keep padding inside the midpoint to every adjacent graphic, horizontally
  * as well as vertically, so a complete crop cannot pick up neighboring text.
  */
-export function graphicCropBox(group:GraphicGroup,groups:GraphicGroup[],crop:GraphicBox,pad=3):GraphicBox {
+export function graphicCropBox(group:GraphicGroup,groups:GraphicGroup[],crop:GraphicBox,pad=3):GraphicBox|undefined {
   const neighbors=groups.filter(other=>other!==group&&other.sourcePage===group.sourcePage);
   const vertical=neighbors.filter(other=>Math.min(other.box.right,group.box.right)>Math.max(other.box.left,group.box.left));
   const horizontal=neighbors.filter(other=>Math.min(other.box.top,group.box.top)>Math.max(other.box.bottom,group.box.bottom));
@@ -16,16 +15,19 @@ export function graphicCropBox(group:GraphicGroup,groups:GraphicGroup[],crop:Gra
   const above=vertical.filter(o=>o.box.bottom>=group.box.top).map(o=>(o.box.bottom-group.box.top)/2);
   const left=horizontal.filter(o=>o.box.right<=group.box.left).map(o=>(group.box.left-o.box.right)/2);
   const right=horizontal.filter(o=>o.box.left>=group.box.right).map(o=>(o.box.left-group.box.right)/2);
-  return {left:Math.max(crop.left,group.box.left-Math.min(pad,...left)),right:Math.min(crop.right,group.box.right+Math.min(pad,...right)),
-    bottom:Math.max(crop.bottom,group.box.bottom-Math.min(pad,...below)),top:Math.min(crop.top,group.box.top+Math.min(pad,...above))};
+  return sourceCrop(crop,group.box,{left:group.box.left-Math.min(pad,...left),bottom:group.box.bottom-Math.min(pad,...below),
+    right:group.box.right+Math.min(pad,...right),top:group.box.top+Math.min(pad,...above)});
 }
 interface CaptionLabel {family:'figure'|'table';key:string;label:string}
 function captionLabel(source:string):CaptionLabel|undefined {
-  const match=source.match(/^(Figure|Fig\.?|Table)\s*([A-Za-z]?\d+(?:\.\d+)?)/iu);
+  const match=source.match(/^(Figure|Fig\.?|Table)\s*([A-Za-z]?\d+(?:\.\d+)*)/iu);
   if(!match)return;
   const family=/^table$/iu.test(match[1])?'table':'figure';
   return {family,key:family+':'+match[2].toLowerCase(),label:match[0]};
 }
+export const hasCaptionPrefix=(source:string)=>/^(?:Figure|Fig\.?|Table)\s*[A-Za-z]?\d+(?:\.\d+)*\s*(?:[|:：]|\.(?=\s|[A-Z]))\s*\S/iu.test(source);
+const isCaption=(b:Block)=>b.kind==='caption'||!b.kindEdited&&(b.kind==='body'||b.kind==='keep')&&hasCaptionPrefix(b.source);
+const compactTitle=(s:string)=>s.normalize('NFKC').replace(/\s+/gu,'').toLowerCase();
 function bounds(blocks:Block[],page:number):GraphicBox|undefined {
   const rects=blocks.flatMap(block=>block.rects).filter(rect=>rect[0]===page);
   if(!rects.length)return;
@@ -41,7 +43,9 @@ function nearby(rect:Rect,box:GraphicBox):boolean {
 /** Keep source panels, legends, subcaptions and main captions in one crop per source page. */
 function sequentialGroups(project:Project):GraphicGroup[] {
   const groups:GraphicGroup[]=[];
+  const paperTitle=compactTitle(project.source?.title||'');
   for(let sourcePage=0;sourcePage<project.pages.length;sourcePage++) {
+    const view=project.pages[sourcePage].viewRect;
     let active:Block[]=[],family:'figure'|'table'|undefined,primary:CaptionLabel|undefined;
     const flush=()=>{
       const box=bounds(active,sourcePage);
@@ -52,6 +56,8 @@ function sequentialGroups(project:Project):GraphicGroup[] {
     for(const block of project.blocks) {
       const rects=block.rects.filter(rect=>rect[0]===sourcePage);
       if(!rects.length)continue;
+      if(block.kind==='caption'&&!block.kindEdited&&sourcePage>0&&view&&paperTitle&&compactTitle(block.source)===paperTitle&&
+        rects.every(r=>r[2]>=view[3]-(view[3]-view[1])*.12))continue;
       const core=block.kind==='figure'?'figure':block.kind==='table'?'table':undefined;
       if(core) {
         const previousBox=bounds(active,sourcePage),currentBox=bounds([block],sourcePage);
@@ -64,7 +70,7 @@ function sequentialGroups(project:Project):GraphicGroup[] {
         if(core==='table')primary ||= captionLabel(block.source);
         continue;
       }
-      if(block.kind==='caption') {
+      if(isCaption(block)) {
         const label=captionLabel(block.source);
         if(label&&((primary&&primary.key!==label.key)||(family&&family!==label.family)))flush();
         const hasCore=active.some(item=>item.kind==='figure'||item.kind==='table');
@@ -89,29 +95,37 @@ function sequentialGroups(project:Project):GraphicGroup[] {
     const hasCore=members.some(block=>block.kind==='figure'||block.kind==='table');
     const caption=members.find(block=>captionLabel(block.source));
     if(!caption)return hasCore?[group]:[]; // An isolated axis label is not a complete graphic.
-    const box=bounds([caption],group.sourcePage)!;
-    if(group.family!=='figure')return hasCore?[group]:[{...group,box}];
-    // Vector plots can be absent from SDT's image nodes. Recover the space immediately
-    // above their numbered caption, bounded by real prose, headers or another caption.
-    // Auxiliary diagram text is not a trustworthy boundary (SDT can report stale coords).
+    const captionBox=bounds([caption],group.sourcePage)!;
+    if(group.family!=='figure')return hasCore?[group]:[{...group,box:captionBox}];
+    const core=bounds(members.filter(block=>block.kind==='figure'||block.kind==='table'),group.sourcePage);
+    const box=core?group.box:captionBox;
+    const view=project.pages[group.sourcePage].viewRect;
+    // Recover untagged figure content above the known region. A boundary can limit
+    // this extension, but must never cut into a detected panel or its caption.
     const barriers=project.blocks.filter(block=>block!==caption&&!group.blockIDs.includes(block.id)&&
       (['body','heading','reference','math','code','table','figure'].includes(block.kind)||block.kind==='keep'&&(block.sourceFlowClass==='excluded'||!!block.frontMatter)||
-       block.kind==='caption'&&!!captionLabel(block.source)))
-      .flatMap(block=>block.rects).filter(rect=>rect[0]===group.sourcePage&&
-        Math.min(rect[3],box.right)>Math.max(rect[1],box.left)&&rect[2]>=box.top+2)
-      .sort((a,b)=>a[2]-b[2]);
-    const above=barriers[0],view=project.pages[group.sourcePage].viewRect;
-    const clearance=above&&project.blocks.some(block=>block.sourceFlowClass==='excluded'&&block.rects.includes(above))?12:6;
-    if(hasCore)return above?[{...group,box:{...group.box,top:Math.max(box.top,above[2]-clearance)}}]:[group];
-    const recovered={left:box.left,right:box.right,
-      bottom:box.bottom,top:Math.max(box.top,above?above[2]-clearance:(view?.[3]??box.top)-34)};
+       isCaption(block)&&!!captionLabel(block.source)))
+      .flatMap(block=>{
+        const excluded=block.sourceFlowClass==='excluded';
+        return block.rects.filter(([page,left,bottom,right,top])=>{
+          if(page!==group.sourcePage||bottom<box.top||right<=left||top<=bottom)return false;
+          if(view&&(left<view[0]-2||bottom<view[1]-2||right>view[2]+2||top>view[3]+2))return false;
+          // Rotated margin labels can have stale rectangles that reach into the text column.
+          if(excluded&&top-bottom>right-left)return false;
+          const span=core||box;
+          return Math.min(right,span.right)>Math.max(left,span.left);
+        }).map(rect=>({bottom:rect[2],clearance:excluded?12:6}));
+      }).sort((a,b)=>a.bottom-b.bottom);
+    const above=barriers[0];
+    const limit=above?above.bottom-above.clearance:core?box.top:(view?.[3]??box.top)-34;
+    const recovered={...box,top:Math.max(box.top,limit)};
+    if(core)return [{...group,box:recovered}];
     const included=members.filter(block=>block===caption||block.rects.some(rect=>rect[0]===group.sourcePage&&
       rect[1]>=recovered.left-3&&rect[3]<=recovered.right+3&&rect[2]>=recovered.bottom&&rect[4]<=recovered.top));
     return[{...group,anchorID:included[0].id,blockIDs:included.map(block=>block.id),box:recovered}];
   });
 }
 
-const union=(a:GraphicBox,b:GraphicBox):GraphicBox=>({left:Math.min(a.left,b.left),bottom:Math.min(a.bottom,b.bottom),right:Math.max(a.right,b.right),top:Math.max(a.top,b.top)});
 const contains=(box:GraphicBox,r:Rect)=>r[1]>=box.left-1&&r[3]<=box.right+1&&r[2]>=box.bottom-1&&r[4]<=box.top+1;
 const clean=(s:string)=>s.replace(/^\s*(?:•\s*|\d+[.)]\s+)/u,'');
 const algorithmTitle=(b:Block)=>/^(?:Algorithm|Procedure)\s*\d+(?=\s|[:.)]|[A-Z])/u.test(clean(b.source))&&
@@ -135,15 +149,20 @@ export function graphicGroups(project:Project):GraphicGroup[] {
     project.blocks.some(next=>next!==b&&!next.kindEdited&&/^(?:Input|Require)\b/iu.test(clean(next.source))&&
       next.rects.length===1&&next.rects[0][0]===b.rects[0][0]&&Math.abs(next.rects[0][1]-b.rects[0][1])<12&&
       b.rects[0][2]-next.rects[0][4]>=-1&&b.rects[0][2]-next.rects[0][4]<=18);
-  // SDT can label a vector plot as a table. Its nearby figure caption owns that core.
+  // A caption may follow a mixture of image, vector and table nodes describing
+  // one figure. Merge touching fragments and overlapping, unnumbered panels.
   for(const figure of groups.filter(g=>g.family==='figure'&&g.label)){
     const caption=figure.blockIDs.map(id=>byID.get(id)!.b).find(b=>captionLabel(b.source)?.label===figure.label);
     const box=caption&&bounds([caption],figure.sourcePage);if(!box)continue;
     for(let i=groups.length-1;i>=0;i--){
-      const candidate=groups[i];if(candidate===figure||candidate.sourcePage!==figure.sourcePage||candidate.family!=='table'||candidate.label)continue;
+      const candidate=groups[i];if(candidate===figure||candidate.sourcePage!==figure.sourcePage||
+        !['figure','table'].includes(candidate.family)||candidate.label)continue;
       const x=Math.min(box.right,candidate.box.right)-Math.max(box.left,candidate.box.left);
       const gap=candidate.box.bottom-box.top;
-      if(x<Math.min(box.right-box.left,candidate.box.right-candidate.box.left)*.5||gap< -3||gap>24)continue;
+      const core=bounds(figure.blockIDs.map(id=>byID.get(id)!.b).filter(b=>b.kind==='figure'||b.kind==='table'),figure.sourcePage);
+      const overlap=core?Math.min(core.top,candidate.box.top)-Math.max(core.bottom,candidate.box.bottom):0;
+      const joined=core&&overlap>=Math.min(core.top-core.bottom,candidate.box.top-candidate.box.bottom)*.5;
+      if(x<Math.min(box.right-box.left,candidate.box.right-candidate.box.left)*.5||gap< -3||gap>24&&!joined)continue;
       figure.box=union(figure.box,candidate.box);figure.blockIDs=[...new Set([...figure.blockIDs,...candidate.blockIDs])];groups.splice(i,1);
     }
   }
@@ -255,6 +274,7 @@ export function applyGraphicRegions(project:Project):{changed:boolean;groups:Gra
   let changed=false;
   for(const b of project.blocks){
     const next=b.kindEdited?undefined:owners.get(b.id);
+    if(next&&b.kind!=='caption'&&isCaption(b)){b.kind='caption';changed=true;}
     if(JSON.stringify(b.originalGraphic)!==JSON.stringify(next)){changed=true;if(next)b.originalGraphic=next;else delete b.originalGraphic;}
   }
   return {changed,groups};

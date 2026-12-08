@@ -29,22 +29,69 @@
     <p class="hint">临时限速和网络错误在原模型重试。切换后的服务可能按其账户计费。</p>
     <label class="preference">补充翻译偏好<textarea id="prompt" rows="3" placeholder="例如：行文简洁，保留技术术语。"></textarea></label>
     <label class="inline preference"><input id="vision-before-review" type="checkbox" />生成 PDF 前自动检查并修复疑难段落</label>
-    <p class="hint">跟随当前支持图片的模型，只发送目标区域和公式细节，无需逐段确认。无法可靠恢复的内容明确保留原貌。</p>
+    <label class="inline preference"><input id="source-audit-before-review" type="checkbox" />用模型筛查全文提取异常并按原图修复</label>
+    <p class="hint">全文筛查分批发送正文文本。图片复核跟随当前支持图片的模型，只发送目标区域和公式细节。无法可靠恢复的内容保留原貌。</p>
     <details class="advanced"><summary>本机代理与凭据说明</summary><button id="use-codex-proxy" type="button">将本机 Codex 代理填入当前模型</button><p class="hint">也可在任意模型项中手动填写地址和模型 ID。本机无密钥服务的 Key 可留空；本机 Codex 代理需保持运行。</p><p class="hint">Key 按配置项与接口地址保存在 Zotero 凭据管理器，不写入翻译项目或 PDF。同一接口的多个模型可以使用不同 Key。</p></details>
     <div class="drawer-save"><button id="save-settings" type="button" class="primary">保存全部设置</button></div>
   </section>
 </details>
 <main class="reading-workspace" id="reading-workspace">
-  <aside class="paragraph-pane"><div class="list-heading"><strong>段落</strong><select id="filter" aria-label="筛选段落"><option value="all">全部</option><option value="pending">未翻译</option><option value="editable">正文 / 标题</option><option value="math-review">公式 / 格式需复核</option><option value="keep">保留英文</option></select></div><div id="block-list"></div></aside>
+  <aside class="paragraph-pane">
+    <div class="list-heading">
+      <strong>段落</strong>
+      <div class="paragraph-filters" role="group" aria-label="筛选段落">
+        <button id="filter-review" type="button" aria-pressed="false">待复核 <span id="review-count">0</span></button>
+        <button id="filter-all" type="button" aria-pressed="true">全部</button>
+        <button id="filter-pending" type="button" aria-pressed="false">未翻译</button>
+        <button id="filter-editable" type="button" aria-label="正文和标题" aria-pressed="false">正文</button>
+        <button id="filter-keep" type="button" aria-pressed="false">保留英文</button>
+      </div>
+    </div>
+    <p id="block-list-empty" class="hint" hidden="hidden"></p>
+    <div id="block-list"></div>
+  </aside>
   <section class="original-pane" aria-label="对应原文">
-    <div class="pane-heading"><strong id="source-page-label">原文预览</strong><div class="row"><button id="source-prev" type="button" aria-label="上一原文页">上一页</button><button id="source-next" type="button" aria-label="下一原文页">下一页</button><select id="source-zoom" aria-label="原文缩放"><option value="1">适合宽度</option><option value="1.5">150%</option><option value="2">200%</option></select></div></div>
+    <div class="pane-heading source-pane-heading">
+      <strong id="source-page-label">原文预览</strong>
+      <div class="source-controls">
+        <div class="source-control-group" role="group" aria-label="原文翻页">
+          <button id="source-prev" type="button" aria-label="上一原文页">上一页</button>
+          <button id="source-next" type="button" aria-label="下一原文页">下一页</button>
+        </div>
+        <div class="source-control-group" role="group" aria-label="原文缩放">
+          <button id="source-zoom-fit" type="button" aria-pressed="true">适合宽度</button>
+          <button id="source-zoom-150" type="button" aria-pressed="false">150%</button>
+          <button id="source-zoom-200" type="button" aria-pressed="false">200%</button>
+        </div>
+      </div>
+    </div>
     <div id="source-viewport" class="source-viewport"><p id="source-preview-status" role="status" class="hint">选择段落后定位对应原文。</p><div id="source-sheet" class="source-sheet"><img id="source-image" alt="原文整页预览" draggable="false" hidden="hidden" /><div id="source-highlights" class="source-highlights"></div></div></div>
     <details id="source-text" class="source-text"><summary>该段提取文本</summary><textarea id="source" readonly="readonly" spellcheck="false" aria-label="英文原文"></textarea></details>
   </section>
   <section class="translation-pane" aria-label="可编辑中文译文">
     <div class="pane-heading"><strong>对应中文</strong><span id="block-title">请选择段落</span></div>
     <div class="translation-content"><label class="translation-label">中文译文<textarea id="translation" spellcheck="false" placeholder="译文可直接修订，人工修订会保留。"></textarea></label><div class="revision-actions"><span id="edit-status" role="status"></span><div class="row"><button id="save-edit" type="button">保存修订</button><button id="retranslate" type="button" class="subtle">重译本段（覆盖）</button></div></div>
-    <details id="vision-panel" class="advanced"><summary>段落格式与图片识别</summary><label>区域类型<select id="kind"><option value="body">正文（翻译）</option><option value="heading">标题（翻译）</option><option value="figure">图（原文）</option><option value="caption">图注 / 表注（原文）</option><option value="table">表格（原文）</option><option value="math">公式（原文）</option><option value="code">代码（原文）</option><option value="reference">参考文献（原文）</option><option value="keep">其他（保留英文）</option></select></label><div class="row"><button id="vision-preview" type="button">查看本段截图</button><button id="vision-recognize" type="button">图片识别本段</button></div><p id="vision-status" class="hint"></p><div id="vision-images"></div><div id="vision-result" hidden="hidden"><label>识别原文<textarea id="vision-text" spellcheck="false" rows="8"></textarea></label><div class="row"><button id="vision-save" type="button">保存识别修订</button><button id="vision-apply" type="button">采用当前识别</button><button id="vision-restore" type="button">恢复本地识别</button></div></div><p class="hint">识别只发送本段原图；采用识别不会直接覆盖旧译文。明确的行内公式可用 LaTeX 修订。</p></details>
+    <details id="vision-panel" class="advanced">
+      <summary>段落格式与图片识别</summary>
+      <details id="kind-control" class="kind-control" hidden="hidden">
+        <summary id="kind-summary">区域类型 <span id="kind-label"></span></summary>
+        <div class="kind-options" role="group" aria-label="区域类型">
+          <button id="kind-body" type="button" aria-pressed="false">正文（翻译）</button>
+          <button id="kind-heading" type="button" aria-pressed="false">标题（翻译）</button>
+          <button id="kind-figure" type="button" aria-pressed="false">图（原文）</button>
+          <button id="kind-caption" type="button" aria-pressed="false">图注 / 表注（原文）</button>
+          <button id="kind-table" type="button" aria-pressed="false">表格（原文）</button>
+          <button id="kind-math" type="button" aria-pressed="false">公式（原文）</button>
+          <button id="kind-code" type="button" aria-pressed="false">代码（原文）</button>
+          <button id="kind-reference" type="button" aria-pressed="false">参考文献（原文）</button>
+          <button id="kind-keep" type="button" aria-pressed="false">其他（保留英文）</button>
+        </div>
+      </details>
+      <div class="row"><button id="vision-preview" type="button">查看本段截图</button><button id="vision-recognize" type="button">图片识别本段</button></div>
+      <p id="vision-status" class="hint"></p><div id="vision-images"></div>
+      <div id="vision-result" hidden="hidden"><label>识别原文<textarea id="vision-text" spellcheck="false" rows="8"></textarea></label><div class="row"><button id="vision-save" type="button">保存识别修订</button><button id="vision-apply" type="button">采用当前识别</button><button id="vision-restore" type="button">恢复本地识别</button></div></div>
+      <p class="hint">识别只发送本段原图；采用识别不会直接覆盖旧译文。明确的行内公式可用 LaTeX 修订。</p>
+    </details>
     <details id="terms-panel" class="advanced"><summary>本文术语表</summary><textarea id="terms" rows="6" spellcheck="false" aria-label="本文术语表，每行一个"></textarea><p class="hint">每篇论文独立识别；一行一个保留英文的术语。</p><div class="row"><button id="save-terms" type="button">保存词表</button><button id="terms-action" type="button">识别本文术语</button></div></details></div>
   </section>
 </main>

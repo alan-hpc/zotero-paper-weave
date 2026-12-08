@@ -10,6 +10,7 @@ export const MODEL_ALIAS='codex-local';
 const LIMIT=1024*1024;
 const IMAGE_BODY_LIMIT=32*1024*1024;
 const VISION_TASK='Transcribe the original English region and its mathematical structure.';
+const SOURCE_AUDIT_TASK='Identify suspicious extraction in English PDF paragraphs.';
 const translationSchema={type:'object',properties:{translation:{type:'string'}},required:['translation'],additionalProperties:false};
 const termsSchema={type:'object',properties:{terms:{type:'array',items:{type:'object',properties:{source:{type:'string'},reason:{type:'string'}},required:['source','reason'],additionalProperties:false}}},required:['terms'],additionalProperties:false};
 const visionKinds=['body','heading','algorithm','figure','table','caption','math'];
@@ -17,6 +18,9 @@ const visionSchema={type:'object',properties:{block_id:{type:'string'},kind:{typ
 const formulaReviewSchema={type:'object',properties:{block_id:{type:'string'},kind:{type:'string',enum:visionKinds},prose_ok:{type:'boolean'},uncertain:{type:'boolean'},issues:{type:'array',items:{type:'string'}},
   math:{type:'array',items:{type:'object',properties:{index:{type:'integer'},complete:{type:'boolean'},isolated:{type:'boolean'},corresponds:{type:'boolean'}},required:['index','complete','isolated','corresponds'],additionalProperties:false}}},required:['block_id','kind','prose_ok','uncertain','issues','math'],additionalProperties:false};
 const formulaTexSchema={type:'object',properties:{block_id:{type:'string'},formula_index:{type:'integer'},faithful:{type:'boolean'},uncertain:{type:'boolean'},issues:{type:'array',items:{type:'string'}}},required:['block_id','formula_index','faithful','uncertain','issues'],additionalProperties:false};
+const sourceAuditSchema={type:'object',properties:{findings:{type:'array',items:{type:'object',properties:{block_id:{type:'string'},evidence:{type:'string'},reason:{type:'string'}},
+  required:['block_id','evidence','reason'],additionalProperties:false}}},required:['findings'],additionalProperties:false};
+const outputSchemas={terms:termsSchema,vision:visionSchema,'formula-review':formulaReviewSchema,'formula-tex':formulaTexSchema,'source-audit':sourceAuditSchema};
 class ProxyError extends Error {constructor(status,code,message){super(message);Object.assign(this,{status,code});}}
 export function codexFailure(diagnostic){
   // A busy local queue or transient rate limit is not exhausted subscription quota.
@@ -49,7 +53,7 @@ export async function runCodex({system,input,kind,images=[],signal,model,timeout
   const directory=await mkdtemp(join(tmpdir(),'paperweave-codex-'));
   try{
     const schemaFile=join(directory,'output-schema.json');
-    await writeFile(schemaFile,JSON.stringify(kind==='terms'?termsSchema:kind==='vision'?visionSchema:kind==='formula-review'?formulaReviewSchema:kind==='formula-tex'?formulaTexSchema:translationSchema),{mode:0o600});
+    await writeFile(schemaFile,JSON.stringify(outputSchemas[kind]||translationSchema),{mode:0o600});
     const imageFiles=[];
     for(const [index,bytes]of images.entries()){
       const path=join(directory,`region-${index+1}.png`);await writeFile(path,bytes,{mode:0o600});imageFiles.push(path);
@@ -101,6 +105,9 @@ export async function runCodex({system,input,kind,images=[],signal,model,timeout
             Array.isArray(value.issues)&&value.issues.length<=20&&value.issues.every(s=>typeof s==='string')&&Array.isArray(value.math)&&value.math.length===input.math_regions?.length&&
             new Set(value.math.map(m=>m?.index)).size===value.math.length&&value.math.every(m=>input.math_regions.some(r=>r.index===m?.index)&&[m?.complete,m?.isolated,m?.corresponds].every(v=>typeof v==='boolean')):
           kind==='formula-tex'?value?.block_id===input.block_id&&value.formula_index===input.formula_index&&typeof value.faithful==='boolean'&&typeof value.uncertain==='boolean'&&Array.isArray(value.issues)&&value.issues.length<=20&&value.issues.every(s=>typeof s==='string'):
+          kind==='source-audit'?Array.isArray(value?.findings)&&value.findings.length<=input.paragraphs.length&&
+            new Set(value.findings.map(f=>f?.block_id)).size===value.findings.length&&value.findings.every(f=>typeof f?.evidence==='string'&&!!f.evidence.trim()&&f.evidence.length<=360&&
+              typeof f.reason==='string'&&!!f.reason.trim()&&f.reason.length<=360&&input.paragraphs.some(p=>p.block_id===f.block_id&&p.text.includes(f.evidence))):
           kind==='terms'?Array.isArray(value?.terms)&&value.terms.every(t=>typeof t?.source==='string'&&typeof t.reason==='string'):
           typeof value?.translation==='string'&&!!value.translation.trim();
         if(!valid){finish(new ProxyError(502,'invalid_output','Codex 返回的翻译结构不完整。'));return;}
@@ -139,7 +146,7 @@ function paperRequest(body){
     const review=input?.task==='Verify Chinese prose and original formula crops against the PDF.'&&typeof input.english_prose==='string'&&input.english_prose.length<=26000&&
       typeof input.chinese_prose==='string'&&input.chinese_prose.length<=26000&&Array.isArray(input.math_regions)&&input.math_regions.length>0&&input.math_regions.length<=5&&
       input.math_regions.every(r=>Number.isInteger(r?.index)&&r.index>=0&&r.index<24&&Number.isInteger(r.image_index)&&r.image_index>=1&&r.image_index<parts.length-1)&&new Set(input.math_regions.map(r=>r.index)).size===input.math_regions.length;
-    const translate=input?.task==='Translate prose while retaining source-bound original formulas.'&&typeof input.paragraph==='string'&&input.paragraph.length<=26000&&
+    const translate=input?.task==='Translate prose while retaining source-bound original formulas.'&&typeof input.paragraph==='string'&&!!input.paragraph.trim()&&input.paragraph.length<=26000&&
       Array.isArray(input.protectedSlots)&&input.protectedSlots.length<=256&&input.protectedSlots.every(s=>typeof s?.reference==='string'&&typeof s?.source==='string');
     const tex=input?.task==='Verify a source-bound mathematical transcription.'&&Number.isInteger(input.formula_index)&&input.formula_index>=0&&input.formula_index<24&&typeof input.latex==='string'&&input.latex.length<=4096;
     if(parts.length<2||!vision&&!review&&!translate&&!tex||typeof input.block_id!=='string'||!input.block_id||input.block_id.length>128)
@@ -158,8 +165,17 @@ function paperRequest(body){
     if(images.reduce((n,b)=>n+b.length,0)>18*LIMIT)throw new ProxyError(413,'input_limit','图片请求合计过大。');
     return{system:messages[0].content,input,kind:vision?'vision':review?'formula-review':tex?'formula-tex':'image-translation',images,requestedModel:body.model};
   }
+  if(input?.task===SOURCE_AUDIT_TASK){
+    const p=input.paragraphs;
+    if(!Array.isArray(p)||!p.length||p.length>8||p.some(b=>typeof b?.block_id!=='string'||!b.block_id.trim()||b.block_id.length>128||
+      !['body','heading'].includes(b.kind)||typeof b.text!=='string'||!b.text.trim()||b.text.length>26000)||
+      new Set(p.map(b=>b.block_id)).size!==p.length||p.reduce((total,b)=>total+b.text.length,0)>26000)
+      throw new ProxyError(400,'invalid_audit','原文筛查仅接受 1–8 个有效正文区域。');
+    return{system:messages[0].content,input:{task:SOURCE_AUDIT_TASK,paragraphs:p},kind:'source-audit',requestedModel:body.model};
+  }
   const kind=typeof input?.paper==='string'?'terms':typeof input?.paragraph==='string'?'translation':undefined;
   if(!kind)throw new ProxyError(400,'unsupported_task','代理只处理术语识别与逐段翻译。');
+  if(kind==='translation'&&!input.paragraph.trim())throw new ProxyError(400,'empty_paragraph','没有可翻译的正文。');
   return{system:messages[0].content,input,kind,requestedModel:body.model};
 }
 export function createProxy({runner=runCodex,model,concurrency=2,maxQueue=3}={}){

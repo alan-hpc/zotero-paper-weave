@@ -68,6 +68,8 @@ Alpha 版本需手动安装升级。其他历史版本见 [GitHub Releases](http
 
 ## 自动处理公式与疑难段落
 
+从 alpha.56 起，可在「模型与翻译偏好」启用「**用模型筛查全文提取异常并按原图修复**」。模型先分批检查已提取正文和标题，筛出黏词、断词、乱码、可疑数字、公式残缺或阅读顺序异常等区域。需要改动原文时，插件再请求独立读图核对，两次一致才采用修正并更新该段译文。筛查结果按批保存，人工修订会保留。使用本机 Codex 时需同时更新并重启 alpha.56 配套代理。
+
 勾选「**生成 PDF 前自动检查并修复疑难段落**」，点击「**翻译并生成 PDF**」。模型需支持图片；使用 Codex 时同时更新并重启 **alpha.50 配套代理**。仅用 DeepSeek 或兼容图片 API 时无需代理。
 
 1. **先复用已有中文**：用原页截图核验中文、数字、公式出现次数和位置。检查通过便保留现有措辞，公式按对应原貌嵌入。
@@ -99,7 +101,7 @@ Alpha 版本需手动安装升级。其他历史版本见 [GitHub Releases](http
 git clone https://github.com/alan-hpc/zotero-paper-weave.git
 cd zotero-paper-weave
 npm ci
-npm run build
+npm run package
 ```
 
 安装包在 `dist/*.xpi`。需要 Codex 代理时可运行 `npm run proxy:codex`，再按上表配置。

@@ -78,8 +78,16 @@ export interface ProviderOptions {
   onRecoveryProgress?:(blockID:string,recovery:TranslationRecovery)=>Promise<void>;
 }
 export class ModelServiceError extends Error {
-  constructor(readonly status:number,readonly code?:string){
-    super(`模型服务返回 HTTP ${status}。请检查 Base URL、模型名称、Key 和余额。`);
+  constructor(readonly status:number,readonly code?:string,readonly requestId?:string){
+    const details:Record<string,string>={
+      invalid_output:'模型返回的内容为空或不符合所需格式。',invalid_json:'模型返回的内容无法解析。',
+      invalid_event:'本机代理无法读取 Codex 响应。',unexpected_tool:'Codex 尝试调用工具，代理已结束本次模型请求。',
+      output_limit:'模型响应超出本机代理的大小上限。',empty_paragraph:'该区域没有可翻译的正文。',
+      codex_auth_required:'本机 Codex 的 ChatGPT 登录需要更新。',codex_usage_limit:'本机 Codex 的可用额度已耗尽。'
+    };
+    const detail=code&&Object.hasOwn(details,code)?details[code]:
+      status>=500?'模型服务未完成本次请求，已保存的进度可继续使用。':'请检查模型设置或服务用量。';
+    super(`${requestId&&requestId!=='request'?requestId+' · ':''}模型服务返回 HTTP ${status}。${detail}`);
     this.name='ModelServiceError';
   }
 }
@@ -262,7 +270,7 @@ export class Provider {
           let code:string|undefined;
           try{const parsed=JSON.parse(detail);if(typeof parsed?.error?.code==='string')code=parsed.error.code;}catch{}
           const quota=quotaExhausted(res.status,code);
-          if(quota)throw new ModelServiceError(res.status,code);
+          if(quota)throw new ModelServiceError(res.status,code,requestId);
           if(options.images?.length&&res.status===400&&code==='invalid_messages')
             throw new Error('当前端点未接受图片输入。若使用本机 Codex，请更新并重启本版配套代理；其他服务请确认所选模型支持图片。');
           if (res.status === 400 && useJSONMode) {
@@ -280,7 +288,7 @@ export class Provider {
             await retry(undefined,res.status,delay);
             continue;
           }
-          throw new ModelServiceError(res.status,code);
+          throw new ModelServiceError(res.status,code,requestId);
         }
         if (useJSONMode) this.jsonMode = true;
         const body = await res.json();
@@ -378,6 +386,7 @@ Return {"terms":[{"source":"exact phrase occurring in the text","reason":"short 
   async translate(block: Block, project: Project): Promise<TranslationResult> {
     block=visionSourceBlock(block);
     const {registry,paragraph:masked,placeholders,boldCount}=prepareTranslation(block,project);
+    if(!masked.trim())throw new Error(`${block.id} 没有可翻译的正文。`);
     const baseSystem = SYSTEM + (listInfo(block)?'\nThis input is one list item. Its bullet or number is rendered separately. Translate only its prose; do not add a bullet or list number.':'') +
       (this.settings.prompt ? '\nAdditional user preferences:\n' + this.settings.prompt : '');
     if((block.translationFailure||block.translationRecovery)&&placeholders.length&&translationParts(masked,placeholders,true).length)

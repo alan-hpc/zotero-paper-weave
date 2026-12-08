@@ -10,6 +10,7 @@ import { latexBox, drawLatex } from './latex';
 import { inlineMathPlan } from './mathPresentation';
 import { visionRenderBlock,visionCrops } from './vision';
 import {formulaImagesCurrent,formulaImagesMatch} from './formulaImages';
+import {containsBox,rectBox,sourceCrop,unionBox,validBox,viewBox,type SourceBox} from './sourceBounds';
 
 /** Design B: keep each complete source page on the left, with translation on the right. */
 export const LAYOUT = {
@@ -42,7 +43,7 @@ interface OriginalPlan {
   image: PDFEmbeddedPage;
   width: number;
   height: number;
-  sourceBox: {left:number;bottom:number;right:number;top:number};
+  sourceBox: SourceBox;
   notice?:string;
   imageHeight?:number;
   sourcePreserved?:boolean;
@@ -66,7 +67,7 @@ interface Sheet {
 export interface RenderPlacement {
   kind:'text'|'formula'|'graphic';blockID:string;blockIDs?:string[];groupLabel?:string;sourcePage:number;pageIndex:number;
   x:number;y:number;width:number;height:number;continued:boolean;
-  sourceBox?:{left:number;bottom:number;right:number;top:number};bold?:boolean;
+  sourceBox?:SourceBox;bold?:boolean;
   listMarker?:string;listDepth?:number;listMarkerX?:number;
   mathExpressions?:string[];
   inlineMathSources?:number[];
@@ -78,20 +79,56 @@ export interface RenderOptions { monoFontBytes?: Uint8Array; onPlacement?:(place
 
 /** A generated document must contain every intended region and every verified
  * formula occurrence. Rendering without this check is not task completion. */
-export function auditRenderCoverage(project:Project,placements:RenderPlacement[]):void {
-  const ids=new Set(project.blocks.map(b=>b.id)),covered=new Set(placements.flatMap(p=>p.blockIDs||[p.blockID]));
-  if(placements.some(p=>!ids.has(p.blockID)||![p.x,p.y,p.width,p.height].every(Number.isFinite)||p.width<=0||p.height<=0||
-    p.y<LAYOUT.bottom-.01||p.y+p.height>LAYOUT.top+.01))throw new Error('PDF 排版存在无效、缺失或越界区域，未保存附件。');
+export function auditRenderCoverage(project:Project,placements:RenderPlacement[],
+  pageBoxes=project.pages.map(p=>p.viewRect&&viewBox(p.viewRect)),graphics=graphicGroups(project)):void {
+  const blocks=new Map(project.blocks.map(b=>[b.id,b])),covered=new Set(placements.flatMap(p=>p.blockIDs||[p.blockID]));
+  const byBlock=new Map<string,RenderPlacement[]>(),previousBottom=new Map<number,number>();
+  for(const p of placements){
+    if(!blocks.has(p.blockID)||p.blockIDs?.some(id=>!blocks.has(id))||!pageBoxes[p.sourcePage]||
+      !Number.isInteger(p.pageIndex)||p.pageIndex<0||![p.x,p.y,p.width,p.height].every(Number.isFinite)||p.width<=0||p.height<=0||
+      p.x<ZX-.01||p.x+p.width>ZX+ZW+.01||p.y<LAYOUT.bottom-.01||p.y+p.height>LAYOUT.top+.01)
+      throw new Error('PDF 排版存在无效、缺失或越界区域，未保存附件。');
+    if(p.y+p.height>(previousBottom.get(p.pageIndex)??Infinity)+.01)throw new Error('PDF 译文区域重叠，未保存附件。');
+    previousBottom.set(p.pageIndex,p.y);
+    if(p.kind!=='text'&&(!p.sourceBox||!validBox(p.sourceBox)||!containsBox(pageBoxes[p.sourcePage]!,p.sourceBox,.01)))
+      throw new Error(`${p.blockID} 的原文区域无效或越界，未保存附件。`);
+    const entries=byBlock.get(p.blockID);
+    if(entries)entries.push(p);else byBlock.set(p.blockID,[p]);
+  }
   const missing=project.blocks.filter(b=>!b.proseGroupAnchor&&(canTranslate(b)||b.kind==='math')&&!covered.has(b.id));
   if(missing.length)throw new Error(`PDF 缺少区域 ${missing.map(b=>b.id).join('、')}，未保存附件。`);
+  const containsSource=(p:RenderPlacement,required:SourceBox)=>{
+    const visible=sourceCrop(pageBoxes[p.sourcePage]!,required);
+    return !!visible&&!!p.sourceBox&&containsBox(p.sourceBox,visible,.01);
+  };
+  const graphicMembers=new Set<string>();
+  for(const g of graphics){
+    const shown=(byBlock.get(g.anchorID)||[]).filter(p=>p.kind==='graphic'&&p.sourcePage===g.sourcePage&&
+      p.blockIDs?.length===g.blockIDs.length&&g.blockIDs.every(id=>p.blockIDs!.includes(id)));
+    if(shown.length!==1||!containsSource(shown[0],g.box))throw new Error(`${g.label||g.anchorID} 的图表缺失、重复或裁切不完整，未保存附件。`);
+    for(const id of g.blockIDs){
+      graphicMembers.add(id);
+      const b=blocks.get(id)!;
+      if(!['figure','table','caption'].includes(b.kind))continue;
+      if(b.rects.some(r=>r[0]===g.sourcePage&&!containsSource(shown[0],rectBox(r))))
+        throw new Error(`${g.label||g.anchorID} 的图形或图注裁切不完整，未保存附件。`);
+    }
+  }
+  for(const b of project.blocks){
+    if((b.proseGroupAnchor||graphicMembers.has(b.id))&&!b.kindEdited)continue;
+    const shown=(byBlock.get(b.id)||[]).filter(p=>p.kind==='formula');
+    if(b.kind!=='math'&&!automaticOriginalMatches(project,b)&&!shown.length)continue;
+    if((b.proseGroup?.rects||b.rects).some(r=>!shown.some(p=>p.sourcePage===r[0]&&containsSource(p,rectBox(r)))))
+      throw new Error(`${b.id} 的公式或保留原文区域裁切不完整，未保存附件。`);
+  }
   for(const b of project.blocks.filter(b=>formulaImagesMatch(project,b))){
-    const indices=placements.filter(p=>p.blockID===b.id).flatMap(p=>p.inlineMathSources||[]);
+    const indices=(byBlock.get(b.id)||[]).flatMap(p=>p.inlineMathSources||[]);
     if(indices.length!==b.mathSpans!.length||b.mathSpans!.some((_,i)=>indices.filter(v=>v===i).length!==1))
       throw new Error(`${b.id} 的原公式位置或出现次数不完整，未保存附件。`);
   }
 }
 
-function pageCrop(page: PDFPage) {
+function pageCrop(page: PDFPage):SourceBox {
   const crop=page.getCropBox();
   return {left:crop.x,bottom:crop.y,right:crop.x+crop.width,top:crop.y+crop.height};
 }
@@ -109,6 +146,7 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
   signal.throwIfAborted();
   const source = await PDFDocument.load(sourceBytes);
   if (source.getPageCount() !== project.pages.length) throw new Error('原 PDF 页数与缓存不匹配。');
+  const pageBoxes=source.getPages().map(pageCrop);
   const doc = await PDFDocument.create(); doc.registerFontkit(fontkit);
   // Embed full static fonts so Chinese, English technical terms and fallback glyphs stay available.
   const zhFont = await doc.embedFont(fontBytes, { subset: false });
@@ -120,7 +158,7 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
   let embeddedSource:Promise<PDFEmbeddedPage[]>|undefined;
   const embeddedPage=async(index:number)=>{
     const cached=embeddedByPage.get(index);if(cached)return cached;
-    embeddedSource ||= bounded(()=>doc.embedPages(source.getPages(),source.getPages().map(pageCrop)),signal,60000,'载入原文及共享公式字形');
+    embeddedSource ||= bounded(()=>doc.embedPages(source.getPages(),pageBoxes),signal,60000,'载入原文及共享公式字形');
     const embedded=(await embeddedSource)[index],label=`载入原文第 ${index+1} 页`;
     if(!(embedded.width>0&&embedded.height>0))throw new Error(`${label} 的版面尺寸无效。`);
     embeddedByPage.set(index,embedded);return embedded;
@@ -132,8 +170,8 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
     const block=visionRenderBlock(savedBlock);
     signal.throwIfAborted();
     for(const group of byAnchor.get(block.id)||[]) {
-      const pageIndex=group.sourcePage,box=graphicCropBox(group,graphics,pageCrop(source.getPage(pageIndex)));
-      if(!(box.right>box.left&&box.top>box.bottom))throw new Error(`${block.id} 的图表裁切范围无效。`);
+      const pageIndex=group.sourcePage,box=graphicCropBox(group,graphics,pageBoxes[pageIndex]);
+      if(!box)throw new Error(`${block.id} 的图表裁切范围无效。`);
       const label=`截取原文第 ${pageIndex+1} 页图表 ${group.label||block.id}`;
       const image=await embeddedPage(pageIndex),imageWidth=box.right-box.left,imageHeight=box.top-box.bottom;
       if(!(image.width>0&&image.height>0))throw new Error(`${label} 失败。`);
@@ -144,10 +182,9 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
     }
     if(graphicMembers.has(block.id)&&!block.kindEdited)continue;
     if(automaticOriginalMatches(project,savedBlock)){
-      for(const region of visionCrops(project,savedBlock)){
-        const pageIndex=region.pageIndex,crop=pageCrop(source.getPage(pageIndex));
-        const box={left:Math.max(crop.left,region.box.left),bottom:Math.max(crop.bottom,region.box.bottom),right:Math.min(crop.right,region.box.right),top:Math.min(crop.top,region.box.top)};
-        if(!(box.right>box.left&&box.top>box.bottom))throw new Error(`${block.id} 的自动原文保留范围无效。`);
+      for(const [i,region] of visionCrops(project,savedBlock).entries()){
+        const pageIndex=region.pageIndex,box=sourceCrop(pageBoxes[pageIndex],rectBox(block.rects[i]),region.box);
+        if(!box)throw new Error(`${block.id} 的自动原文保留范围无效。`);
         const image=await embeddedPage(pageIndex),imageWidth=box.right-box.left,imageHeight=box.top-box.bottom;
         const scale=Math.min((ZW-24)/imageWidth,(TEXT_HEIGHT-20-GAP*2)/imageHeight,1);
         plansByPage[pageIndex].push({kind:'formula',block,blockIDs:[block.id],image,width:imageWidth*scale,height:imageHeight*scale+20,imageHeight:imageHeight*scale,sourceBox:box,
@@ -161,12 +198,12 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
       throw new Error(`${block.id} 缺少有效的原文页码，无法与译文对应。`);
     }
     if(block.kind==='math') {
-      const boxes=new Map<number,{left:number;bottom:number;right:number;top:number}>();
+      const boxes=new Map<number,SourceBox>();
       for(const rect of block.rects) {
         const pageIndex=rect[0];
         if(!Number.isInteger(pageIndex)||pageIndex<0||pageIndex>=source.getPageCount())
           throw new Error(`${block.id} 的公式页码无效。`);
-        const crop=source.getPage(pageIndex).getCropBox(),pad=3;
+        const crop=pageBoxes[pageIndex],pad=3;
         const middle=(rect[1]+rect[3])/2;
         const surrounding=project.blocks.filter(candidate=>candidate.kind==='body'&&!candidate.originalGraphic&&!candidate.frontMatter&&!candidate.proseGroupAnchor).flatMap(candidate=>candidate.rects.map(r=>({rect:r,weight:Math.max(1,candidate.source.length/candidate.rects.length)})))
           .filter(candidate=>candidate.rect[0]===pageIndex&&candidate.rect[1]<=middle&&candidate.rect[3]>=middle)
@@ -186,18 +223,20 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
         // text column at the same vertical slice so the original numbers are retained too.
         const columnLeft=column.length?Math.min(...column.map(candidate=>candidate.rect[1])):rect[1];
         const columnRight=column.length?Math.max(...column.map(candidate=>candidate.rect[3])):rect[3];
-        const left=Math.max(crop.x,Math.min(rect[1],columnLeft)-pad),right=Math.min(crop.x+crop.width,Math.max(rect[3],columnRight)+pad);
+        // A short final prose line can share the formula's vertical bounds in SDT.
+        // Keep the formula's left edge in that case, while retaining the number at the right margin.
+        const proseAtLeft=surrounding.some(({rect:r})=>r[1]<rect[1]&&r[2]<rect[4]+pad&&r[4]>rect[2]-pad);
+        const left=proseAtLeft?rect[1]:Math.min(rect[1],columnLeft)-pad,right=Math.max(rect[3],columnRight)+pad;
         // Closely stacked equations have less than two padding margins between them.
         // Bound each margin by the shared midpoint so a crop cannot repeat its neighbor.
         const neighbors=project.blocks.filter(b=>b!==savedBlock&&!b.proseGroupAnchor).flatMap(b=>b.proseGroup?.rects||b.rects)
           .filter(r=>r[0]===pageIndex&&Math.min(r[3],right)>Math.max(r[1],left));
         const below=neighbors.filter(r=>r[4]<=rect[2]).map(r=>(rect[2]-r[4])/2);
         const above=neighbors.filter(r=>r[2]>=rect[4]).map(r=>(r[2]-rect[4])/2);
-        const bottom=Math.max(crop.y,rect[2]-Math.min(pad,...below)),top=Math.min(crop.y+crop.height,rect[4]+Math.min(pad,...above));
-        if(!(right>left&&top>bottom))throw new Error(`${block.id} 的公式裁切范围无效。`);
+        const box=sourceCrop(crop,rectBox(rect),{left,right,bottom:rect[2]-Math.min(pad,...below),top:rect[4]+Math.min(pad,...above)});
+        if(!box)throw new Error(`${block.id} 的公式裁切范围无效。`);
         const previous=boxes.get(pageIndex);
-        boxes.set(pageIndex,previous?{left:Math.min(previous.left,left),bottom:Math.min(previous.bottom,bottom),
-          right:Math.max(previous.right,right),top:Math.max(previous.top,top)}:{left,bottom,right,top});
+        boxes.set(pageIndex,previous?unionBox(previous,box):box);
       }
       for(const [pageIndex,box] of boxes) {
         const label=`截取原文第 ${pageIndex+1} 页公式`;
@@ -216,13 +255,13 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
     if(needsReview){
       // An old draft with no provable formula correspondence must not print flattened math.
       // Preserve its original paragraph and retain the editable Chinese in the project.
-      const pages=new Map<number,{left:number;bottom:number;right:number;top:number}>();
+      const pages=new Map<number,SourceBox>();
       for(const r of block.rects){
-        const old=pages.get(r[0]);pages.set(r[0],old?{left:Math.min(old.left,r[1]),bottom:Math.min(old.bottom,r[2]),right:Math.max(old.right,r[3]),top:Math.max(old.top,r[4])}:
-          {left:r[1],bottom:r[2],right:r[3],top:r[4]});
+        const old=pages.get(r[0]),box=rectBox(r);pages.set(r[0],old?unionBox(old,box):box);
       }
       for(const [pageIndex,area]of pages){
-        const crop=source.getPage(pageIndex).getCropBox(),box={left:Math.max(crop.x,area.left-1.2),bottom:Math.max(crop.y,area.bottom-1.2),right:Math.min(crop.x+crop.width,area.right+1.2),top:Math.min(crop.y+crop.height,area.top+1.2)};
+        const box=sourceCrop(pageBoxes[pageIndex],area,{left:area.left-1.2,bottom:area.bottom-1.2,right:area.right+1.2,top:area.top+1.2});
+        if(!box)throw new Error(`${block.id} 的保留原文范围无效。`);
         const image=await embeddedPage(pageIndex),imageWidth=box.right-box.left,imageHeight=box.top-box.bottom;
         const scale=Math.min((ZW-24)/imageWidth,(TEXT_HEIGHT-20-GAP*2)/imageHeight,1);
         plansByPage[pageIndex].push({kind:'formula',block,blockIDs:[block.id],image,width:imageWidth*scale,height:imageHeight*scale+20,
@@ -379,7 +418,7 @@ export async function render(project: Project, sourceBytes: Uint8Array, fontByte
     p.drawText('以下附上完整原 PDF，便于检索、复制和批注。',{x:LAYOUT.margin,y:LAYOUT.height-112,size:12,font:zhFont,color:grey});
     const copied=await doc.copyPages(source,source.getPageIndices());copied.forEach(page=>doc.addPage(page));
   }
-  auditRenderCoverage(project,placements);
+  auditRenderCoverage(project,placements,pageBoxes,graphics);
   doc.setTitle(`${project.source.title} — English / Chinese 60-40`);
   doc.setCreator('PaperWeave '+project.pluginVersion);
   doc.setSubject('Original PDF pages preserved on the left; editable page-grouped translations on the right.');

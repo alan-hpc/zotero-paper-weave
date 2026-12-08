@@ -3,7 +3,7 @@ import { canonicalListSource } from './lists';
 import { scriptSource } from './inlineMath';
 import { recognizeMath } from './mathRecognition';
 import { applyAuthorMetadata } from './frontMatter';
-import { applyGraphicRegions } from './graphics';
+import { applyGraphicRegions,hasCaptionPrefix } from './graphics';
 import { applyProseGroups } from './proseGroups';
 import { normalizeSourceNode, sourceBoundarySpace, referenceBoundaries } from './sourceText';
 
@@ -153,14 +153,14 @@ export async function extractProject(host: any, item: any, version: string,
       normalized.ranges[0].end === source.length;
     const classificationSource = source.replace(/^(?:•\s+|\d+[.)]\s+)/u, '');
     // Independent safeguards for captions, bibliography headings, and metadata.
-    if ((kind==='body'||kind==='keep')&&/^(?:fig(?:ure)?\.?|table)\s*\d+\s*[.:]/i.test(classificationSource)) kind = 'caption';
+    if ((kind==='body'||kind==='keep')&&hasCaptionPrefix(classificationSource)) kind = 'caption';
     if (/^(?:references|bibliography|literature cited)\s*$/i.test(classificationSource)) kind = 'reference';
     if (/^(?:arxiv:|https?:\/\/|doi:|©|copyright\b)/i.test(classificationSource)) kind = 'keep';
     if (!source && !rects.length) continue;
     if (!rects.length) throw new Error(`段落 ${ref} 缺少版面坐标，已停止以避免丢失原文。`);
     blocks.push({ id: `b${ref}`, source, rects, kind, sourceType:n.type, sourceFlowClass:n.flowClass,
       list:entry.list,translation: '', edited: false, preserveSource,
-      mathSpans:kind==='body'||kind==='heading'?recognizeMath(source,sourceNodes):undefined,
+      mathSpans:kind==='body'||kind==='heading'?recognizeMath(source,sourceNodes,kind):undefined,
       sourceBoldRanges: boldWhole ? [] : normalized.ranges, boldWhole });
   }
   const pages = structure.catalog?.pages;

@@ -5,22 +5,24 @@ import {latexBox} from './latex';
 import {inlineMathPlan} from './mathPresentation';
 import {proseSourceBlock} from './proseGroups';
 import {mathStyleHints,restoreMathWeight} from './mathStyles';
-import {numericCoverage} from './visionNumbers';
+import {hasSplitDecimal,numericCoverage,reconcilesSplitDecimals} from './visionNumbers';
 import {fingerprint} from './fingerprint';
 import {blockInputKey} from './model';
 import {formulaCrops,formulaImagesCurrent} from './formulaImages';
+import {sourceAuditFinding} from './sourceAudit';
+import {containsBox,rectBox,sourceCrop,viewBox,type SourceBox} from './sourceBounds';
 
 export const VISION_PROTOCOL=1;
-export const RECOGNITION_VERSION=5;
+export const RECOGNITION_VERSION=7;
 export type VisionMode='paragraph'|'context';
 export type CaptureMode=VisionMode|'formula-tight'|'formula-wide'|'formula-isolated';
-export interface VisionImage {pageIndex:number;box:{left:number;bottom:number;right:number;top:number};dataURL:string;fingerprint:string;role?:'detail';formulaIndex?:number}
+export interface VisionImage {pageIndex:number;box:SourceBox;dataURL:string;fingerprint:string;role?:'detail';formulaIndex?:number}
 export interface VisionRecord {
   protocol:1;cacheKey:string;requestKey:string;sourceHash:string;sourceKey:string;blockID:string;inputKey:string;blockKey:string;
   baseURL:string;model:string;created:string;sourceText:string;
   kind:'body'|'heading'|'algorithm'|'figure'|'table'|'caption'|'math';
   status:'ready'|'review';issues:string[];active:boolean;imageFingerprints:string[];rawSourceText:string;manuallyEdited:boolean;
-  recognitionVersion?:2|3|4|5;
+  recognitionVersion?:2|3|4|5|6|7;
   sourceStyleRestored?:boolean;
 }
 /** A deterministic cache identifier, not an authentication or security digest. */
@@ -40,8 +42,29 @@ export function rebindVisionWhitespace(project:Project,old:Block,fresh:Block):Vi
   if(!visionMatches(project,old)||compact(old.source)!==compact(fresh.source)||geometry(old)!==geometry(fresh))return old.vision;
   return {...old.vision!,inputKey:visionInputKey(project,fresh),blockKey:blockKey(fresh)};
 }
-export const visionNeedsReview=(b:Block)=>!formulaImagesCurrent(b)&&!b.originalGraphic&&!b.proseGroupAnchor&&!b.frontMatter&&(b.kind==='body'||b.kind==='heading')&&
-  (!!b.formulaProgress||!!b.translationFailure||!!b.translationRecovery||!!b.translationNeedsRefresh||!!b.sourceRepairReason||inlineMathPlan(visionRenderBlock(b)).needsReview||visionRenderBlock(b).mathSpans?.some(s=>s.representation==='review')===true);
+export const splitDecimalNeedsReview=(b:Block)=>!visionTranslationKey(b)&&hasSplitDecimal(proseSourceBlock(b).source);
+const corruptGlyph=/[\uFFFD\p{Co}]/u;
+export const sourceNeedsVision=(b:Block)=>!visionTranslationKey(b)&&
+  (!!sourceAuditFinding(b)||corruptGlyph.test(proseSourceBlock(b).source)||splitDecimalNeedsReview(b));
+export const retryAuditedOriginal=(b:Block)=>!!b.automaticOriginal&&!!sourceAuditFinding(b)&&
+  b.automaticOriginal.sourceAuditKey!==b.sourceAudit!.inputKey;
+export function visionNeedsReview(b:Block):boolean {
+  if(formulaImagesCurrent(b)||b.originalGraphic||b.proseGroupAnchor||b.frontMatter||!['body','heading'].includes(b.kind))return false;
+  const rendered=visionRenderBlock(b);
+  return !!b.formulaProgress||!!b.translationFailure||!!b.translationRecovery||!!b.translationNeedsRefresh||!!b.sourceRepairReason||
+    sourceNeedsVision(b)||inlineMathPlan(rendered).needsReview||
+    rendered.mathSpans?.some(s=>s.representation==='review')===true;
+}
+
+/** Reopen a legacy original-only result only when its sole recorded obstacle
+ * was a decimal that the matching image transcription already reconciled. */
+export function retryLegacySplitDecimal(project:Project,b:Block):boolean {
+  const v=b.vision,reason=b.automaticOriginal?.reason;
+  if(!v||b.edited||v.active||v.manuallyEdited||v.kind!==b.kind||!reason?.startsWith('识别中的数字或编号与本地提取不同（')||
+    !visionMatches(project,b)||!reconcilesSplitDecimals(proseSourceBlock(b).source,v.rawSourceText))return false;
+  if(v.status==='ready')return (v.recognitionVersion||0)>=6&&!v.issues.length;
+  return (v.recognitionVersion||0)<6&&v.issues.length===1&&v.issues[0]===reason;
+}
 
 export function pngDataURL(bytes:Uint8Array):string {
   if(bytes.length<33||bytes.length>6*1024*1024||![137,80,78,71,13,10,26,10].every((v,i)=>bytes[i]===v)||
@@ -71,8 +94,8 @@ export function visionCrops(project:Project,block:Block,mode:CaptureMode='paragr
     // Justified SDT boxes can stop before the last glyph. Recover only a narrow,
     // same-column envelope supported by existing source geometry.
     const right=peers.length>=2?Math.max(r[3],...peers.map(p=>p[3])):r[3];
-    const box={left:Math.max(view[0],r[1]-2),bottom:Math.max(view[1],r[2]-2),right:Math.min(view[2],right+2),top:Math.min(view[3],r[4]+2)};
-    if(!(box.right>box.left&&box.top>box.bottom))throw new Error('原文截图范围无效。');
+    const box=sourceCrop(viewBox(view),rectBox(r),{left:r[1]-2,bottom:r[2]-2,right:right+2,top:r[4]+2});
+    if(!box)throw new Error('原文截图范围无效。');
     return {pageIndex:r[0],box};
   });
   if(mode==='paragraph')return regions;
@@ -82,12 +105,17 @@ export function visionCrops(project:Project,block:Block,mode:CaptureMode='paragr
     b.rects.reduce((n,r)=>n+(r[3]-r[1])*(r[4]-r[2]),0)-a.rects.reduce((n,r)=>n+(r[3]-r[1])*(r[4]-r[2]),0))
     .flatMap(s=>s.rects).filter(r=>block.rects.some(p=>p[0]===r[0]&&r[1]>=p[1]-1&&r[3]<=p[3]+1&&r[2]>=p[2]-1&&r[4]<=p[4]+1));
   const seen=new Set<string>();
-  return [...regions,...details.filter(r=>{const key=JSON.stringify(r);if(seen.has(key))return false;seen.add(key);return true;})
-    .slice(0,6-regions.length).map(r=>{const p=regions.find(p=>p.pageIndex===r[0]&&p.box.left<=r[1]&&p.box.right>=r[3]&&p.box.bottom<=r[2]&&p.box.top>=r[4])!;
-      return {pageIndex:r[0],role:'detail' as const,box:{left:Math.max(p.box.left,r[1]-4),bottom:Math.max(p.box.bottom,r[2]-4),right:Math.min(p.box.right,r[3]+4),top:Math.min(p.box.top,r[4]+4)}};})];
+  const closeups=details.flatMap(r=>{
+    const key=JSON.stringify(r);if(seen.has(key))return [];seen.add(key);
+    const target=rectBox(r),parent=regions.find(p=>p.pageIndex===r[0]&&containsBox(p.box,target));
+    if(!parent)return []; // Keep the complete paragraph image when a detail reaches beyond the visible page.
+    const box=sourceCrop(parent.box,target,{left:r[1]-4,bottom:r[2]-4,right:r[3]+4,top:r[4]+4});
+    return box?[{pageIndex:r[0],role:'detail' as const,box}]:[];
+  });
+  return [...regions,...closeups.slice(0,6-regions.length)];
 }
 export function validateVisionText(text:string):void {
-  if(typeof text!=='string'||!text.trim()||text.length>26000||/\u0000/u.test(text))throw new Error('图片识别没有返回完整、有效的英文原文。');
+  if(typeof text!=='string'||!text.trim()||text.length>26000||/\u0000/u.test(text)||corruptGlyph.test(text))throw new Error('图片识别没有返回完整、有效的英文原文。');
   let rest='',cursor=0;
   for(const m of text.matchAll(new RegExp(LATEX_EXPRESSION))){
     rest+=text.slice(cursor,m.index);cursor=m.index!+m[0].length;
@@ -113,7 +141,15 @@ Preserve visible grammatical errors as written. Awkward wording or grammar alone
 A prose paragraph referring to Figure 13, Table 2 or Algorithm 4 is still body text. Classify it as figure/table/algorithm only when the image itself shows that non-prose content, not merely because its prose cites a label.
 A narrative paragraph beginning with a bold subsection label is still body text, including paragraphs explaining plot results. A numbered figure caption is caption; a paragraph discussing measurements is body. Do not classify by topic alone.
 Preserve every visible citation, footnote number, parenthetical figure reference, percentage and hardware model number. Do not omit repeated references such as Figure 17 left and Figure 17 middle.
+Inspect word boundaries, glyphs, formulas, punctuation, reading order and numeric occurrences independently of the approximate extraction. Correct only transcription defects supported by the image. The extracted text may contain duplicated or adjacent-column content that does not appear in the target region.
 Return JSON: {"block_id":"requested ID","kind":"body|heading|algorithm|figure|table|caption|math","source_text":"original English with LaTeX","uncertain":false,"issues":[]}.`;
+function visibleReading(text:string):string {
+  return text.normalize('NFC').replace(new RegExp(LATEX_EXPRESSION),expression=>{
+    const tex=latexBody(expression)?.trim();
+    if(tex===undefined)return expression;
+    return /^[+-]?\d+(?:\.\d+)?$/u.test(tex)?tex:'\\('+tex+'\\)';
+  }).replace(/\*\*/gu,'').replace(/\s+/gu,' ').trim();
+}
 export async function recognizeVision(client:Pick<Provider,'json'>,settings:Settings,project:Project,block:Block,images:VisionImage[],signal:AbortSignal,mode:VisionMode='paragraph'):Promise<VisionRecord> {
   signal.throwIfAborted();
   const expected=visionCrops(project,block,mode);
@@ -121,21 +157,25 @@ export async function recognizeVision(client:Pick<Provider,'json'>,settings:Sett
     throw new Error('图片识别请求过大或格式无效。');
   if(images.length!==expected.length||images.some((image,index)=>image.fingerprint!==visionFingerprint(image.dataURL)||
     image.pageIndex!==expected[index].pageIndex||image.role!==expected[index].role||JSON.stringify(image.box)!==JSON.stringify(expected[index].box)))throw new Error('原文截图与目标段落绑定不一致。');
-  const styles=mathStyleHints(project,block);
-  const inputKey=visionInputKey(project,block),requestKey=visionFingerprint(JSON.stringify(['recognition-'+RECOGNITION_VERSION,inputKey,settings.baseURL,settings.model,images.map(i=>i.fingerprint),images.map(i=>i.box),...(styles.length?[styles]:[]),...(mode==='context'?['context',images.map(i=>i.role||'paragraph')]:[])]));
+  const styles=mathStyleHints(project,block),finding=sourceAuditFinding(block);
+  const inputKey=visionInputKey(project,block),requestKey=visionFingerprint(JSON.stringify(['recognition-'+RECOGNITION_VERSION,inputKey,settings.baseURL,settings.model,images.map(i=>i.fingerprint),images.map(i=>i.box),finding,...(styles.length?[styles]:[]),...(mode==='context'?['context',images.map(i=>i.role||'paragraph')]:[])]));
   if(visionMatches(project,block)&&(block.vision!.manuallyEdited||block.vision!.requestKey===requestKey&&
     (block.vision!.status!=='review'||block.vision!.recognitionVersion===RECOGNITION_VERSION)))return block.vision!;
   const target=proseSourceBlock(block);
+  const task={task:'Transcribe the original English region and its mathematical structure.',block_id:block.id,
+    regions:images.map(i=>({source_page:i.pageIndex+1,box:i.box,role:i.role||'paragraph'})),paper_title:project.source.title};
+  const options={images:images.map(i=>i.dataURL),visionTranscription:true,maxAttempts:2,timeoutMS:120000};
   let reread:{missing?:string[];extra?:string[];kind?:string;error?:string;issues?:string[]}|undefined;
+  let independentlyChecked=false;
   for(let attempt=0;attempt<2;attempt++){
-  const result=await client.json(SYSTEM,{task:'Transcribe the original English region and its mathematical structure.',block_id:block.id,
-    approximate_text:target.source,regions:images.map(i=>({source_page:i.pageIndex+1,box:i.box,role:i.role||'paragraph'})),paper_title:project.source.title,
+  const result=await client.json(SYSTEM,{...task,approximate_text:target.source,...(finding?{suspected_extraction_error:finding}:{}),
     ...(mode==='context'?{verification:'Inspect complete paragraph and all supplied mathematical detail images. Resolve the exact visible symbols without relying on the approximate extraction.'}:{}),
     ...(reread?{recheck:{reason:'Re-read the attached images and resolve the reported validation diagnostics. Local extraction is a diagnostic, not permission to invent missing text.',missing_numbers:reread.missing,extra_numbers:reread.extra,previous_kind:reread.kind,expected_kind:block.kind,validation_error:reread.error,model_issues:reread.issues}}:{}),
     ...(styles.length?{mathematical_bold_glyphs:styles}:{})},
-    {images:images.map(i=>i.dataURL),visionTranscription:true,requestId:'图片识别 '+block.id+(attempt?' · 复查 2/2':''),maxAttempts:2,timeoutMS:120000});
+    {...options,requestId:'图片识别 '+block.id+(attempt?' · 复查 2/2':'')});
   signal.throwIfAborted();
   if(result?.block_id!==block.id)throw Object.assign(new Error('图片识别返回了其他段落，已停止以防混用论文。'),{code:'PW_VISION_INVALID',fatal:true});
+  let verifying=false;
   try{
   if(result?.block_id!==block.id||!['body','heading','algorithm','figure','table','caption','math'].includes(result?.kind)||
     typeof result.uncertain!=='boolean'||!Array.isArray(result.issues)||result.issues.some((s:unknown)=>typeof s!=='string')||result.issues.length>20)
@@ -147,10 +187,27 @@ export async function recognizeVision(client:Pick<Provider,'json'>,settings:Sett
   else if(result.kind!==block.kind)issues.push('识别的正文/标题类型与当前分类不同，请对照原图确认。');
   const ratio=result.source_text.replace(/\\[a-z]+|[\s{}]/giu,'').length/Math.max(1,target.source.replace(/\s/gu,'').length);
   if(ratio<.45||ratio>2.5)issues.push('识别长度与原段落差异较大，需要对照原图确认。');
-  const coverage=numericCoverage(target.source,result.source_text);
-  if(!coverage.matches)issues.push(`识别中的数字或编号与本地提取不同（缺少：${coverage.missing.slice(0,12).join('、')||'无'}；多出：${coverage.extra.slice(0,12).join('、')||'无'}），请对照原图核对。`);
+  const splitRepair=reconcilesSplitDecimals(target.source,result.source_text);
+  const coverage=splitRepair?{matches:true,missing:[],extra:[]}:numericCoverage(target.source,result.source_text);
+  if(hasSplitDecimal(target.source)&&hasSplitDecimal(result.source_text))issues.push('图片识别结果仍有分离的小数点，请重新读取原图中的数字。');
+  let confirmed=false;
+  if(!result.uncertain&&!issues.length&&(finding||corruptGlyph.test(target.source))&&
+    visibleReading(result.source_text)!==visibleReading(target.source)){
+    independentlyChecked=true;verifying=true;
+    // The second read gets neither a proposed answer nor the damaged extraction.
+    const check=await client.json(SYSTEM+' Read this image independently from scratch.',
+      {...task,approximate_text:'',verification:'Transcribe exactly what is visible without consulting extracted text.'},
+      {...options,requestId:'独立核对原图 '+block.id});
+    signal.throwIfAborted();
+    if(check?.block_id!==block.id)throw Object.assign(new Error('独立核对返回了其他段落，已停止以防混用论文。'),{fatal:true});
+    verifying=false;
+    confirmed=check.kind===result.kind&&check.uncertain===false&&Array.isArray(check.issues)&&!check.issues.length&&
+      typeof check.source_text==='string'&&visibleReading(check.source_text)===visibleReading(result.source_text);
+    if(!confirmed)issues.push('两次独立读图的正文或数字不一致。');
+  }
+  if(!coverage.matches&&!confirmed)issues.push(`识别中的数字或编号与本地提取不同（缺少：${coverage.missing.slice(0,12).join('、')||'无'}；多出：${coverage.extra.slice(0,12).join('、')||'无'}），请对照原图核对。`);
   if(result.uncertain&&!issues.length)issues.push('模型报告了无法确定的文字或数学符号。');
-  if(!attempt&&issues.length){
+  if(!attempt&&issues.length&&!independentlyChecked){
     reread={missing:coverage.missing.slice(0,40),extra:coverage.extra.slice(0,40),kind:result.kind,issues:issues.slice(0,12)};continue;
   }
   const sourceText=styled.text.trim();
@@ -158,6 +215,8 @@ export async function recognizeVision(client:Pick<Provider,'json'>,settings:Sett
     baseURL:settings.baseURL,model:settings.model,created:new Date().toISOString(),sourceText,kind:result.kind,
     status:issues.length?'review':'ready',issues:issues.slice(0,20),active:false,imageFingerprints:images.map(i=>i.fingerprint),rawSourceText:result.source_text.trim(),manuallyEdited:false,recognitionVersion:RECOGNITION_VERSION,...(styled.restored?{sourceStyleRestored:true}:{})};
   }catch(error){
+    signal.throwIfAborted();
+    if(verifying)throw error;
     const message=error instanceof Error?error.message:'图片识别结果无效。';
     if(!attempt){reread={error:message};continue;}
     throw Object.assign(new Error(message),{code:'PW_VISION_INVALID',imageFingerprints:images.map(i=>i.fingerprint)});

@@ -157,7 +157,7 @@ function cropFrame(row:Rect,outside:Glyph[]):Rect {
 }
 
 /** Recognize complete mathematical islands. PDF math stays bound to its original glyphs. */
-export function recognizeMath(source:string,nodes:MathNode[]):InlineMathSpan[] {
+export function recognizeMath(source:string,nodes:MathNode[],kind?:'body'|'heading'):InlineMathSpan[] {
   const geometry=sourceGeometry(source,nodes),output:InlineMathSpan[]=[];
   const paragraphBase=geometry.glyphs.filter(g=>!g.script&&!/[ˆ̂̄′″]/u.test(g.char));
   const paragraphFont=Math.max(5,Math.min(24,(median(paragraphBase.map(g=>g.rect[4]-g.rect[2]))||8.6)/.86));
@@ -206,5 +206,15 @@ export function recognizeMath(source:string,nodes:MathNode[]):InlineMathSpan[] {
       ...(wrapped?{flow:'wrapped' as const}:{}),
       reason:safe?'原文数学字形及二维布局保留':'数学区域的字符坐标覆盖不足，需复核'});
   }
-  return output;
+  return kind==='heading'?output.filter(span=>!headingTextSpan(source,span)):output;
+}
+
+const sectionNumber=/^\s*(?:\d+|[A-Z])(?:\.\d+)+(?:\.(?=\s|\p{L}|$)|(?=\s|$))/u;
+
+/** Numbered headings and Top-k/Top-p labels are ordinary text, even in italic fonts. */
+export function headingTextSpan(source:string,span:InlineMathSpan):boolean {
+  if(!span.features.length||span.features.some(feature=>feature!=='italic-math'))return false;
+  const number=source.match(sectionNumber)?.[0];
+  return !!number&&span.end<=number.length||[...source.matchAll(/\bTop\s*[-‑–]\s*[kp]\b/giu)]
+    .some(m=>span.start>=m.index!&&span.end<=m.index!+m[0].length);
 }

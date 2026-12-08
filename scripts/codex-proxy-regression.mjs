@@ -22,7 +22,7 @@ export async function verifyCodexProxy(){
     if(['vision','formula-review','image-translation'].includes(kind)){visionInputs.push(images);assert.ok(images.every(b=>b.equals(png)));}
     calls++;active++;maximum=Math.max(maximum,active);
     try{await new Promise((resolve,reject)=>{const t=setTimeout(resolve,5);signal.addEventListener('abort',()=>{clearTimeout(t);reject(Object.assign(new Error('cancelled'),{status:499}));},{once:true});});
-      return{value:kind==='vision'?recognized:kind==='formula-review'?{block_id:input.block_id,kind:'body',prose_ok:true,uncertain:false,issues:[],math:input.math_regions.map(r=>({index:r.index,complete:true,isolated:true,corresponds:true}))}:kind==='formula-tex'?{block_id:input.block_id,formula_index:input.formula_index,faithful:true,uncertain:false,issues:[]}:kind==='terms'?{terms:[]}:{translation:input.paragraph},model:MODEL_ALIAS};
+      return{value:kind==='vision'?recognized:kind==='formula-review'?{block_id:input.block_id,kind:'body',prose_ok:true,uncertain:false,issues:[],math:input.math_regions.map(r=>({index:r.index,complete:true,isolated:true,corresponds:true}))}:kind==='formula-tex'?{block_id:input.block_id,formula_index:input.formula_index,faithful:true,uncertain:false,issues:[]}:kind==='terms'?{terms:[]}:kind==='source-audit'?{findings:[]}:{translation:input.paragraph},model:MODEL_ALIAS};
     }finally{active--;}
   }});
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
@@ -41,6 +41,8 @@ export async function verifyCodexProxy(){
     assert.equal((await post({...body('custom'),model:'account-model-id'})).status,200);
     assert.equal(requestedModels.at(-1),'account-model-id','the model field forwards an explicit account model to the CLI');
     assert.equal((await post({...body('blocked'),model:'--invalid-option'})).status,400);
+    const empty=await post(body(' '));assert.equal(empty.status,400);
+    assert.equal((await empty.json()).error.code,'empty_paragraph');
     assert.equal((await fetch(url+'/v1/chat/completions',{method:'OPTIONS'})).status,404);
     assert.equal((await post(body('x'.repeat(1024*1024+1)))).status,413);
     assert.equal(calls,6,'rejected requests never reach the Codex runner');
@@ -65,6 +67,13 @@ export async function verifyCodexProxy(){
     const texResponse=await post(texReview);assert.equal(texResponse.status,200);assert.equal(JSON.parse((await texResponse.json()).choices[0].message.content).faithful,true);
     const badReview=structuredClone(review);badReview.messages[1].content[0].text=JSON.stringify({task:'Verify Chinese prose and original formula crops against the PDF.',block_id:'b1',english_prose:'Use [M0].',chinese_prose:'使用 [M0]。',math_regions:[{index:0,image_index:20}]});
     assert.equal((await post(badReview)).status,400,'a formula cannot refer to an unattached image');
+    const audit=body('');
+    const paragraph={block_id:'b1',kind:'body',text:'The scheduler runs onGPU.'};
+    const auditPayload=paragraphs=>JSON.stringify({task:'Identify suspicious extraction in English PDF paragraphs.',paragraphs});
+    audit.messages[1].content=auditPayload([paragraph]);
+    const auditResponse=await post(audit);assert.equal(auditResponse.status,200);
+    assert.deepEqual(JSON.parse((await auditResponse.json()).choices[0].message.content),{findings:[]});
+    audit.messages[1].content=auditPayload([paragraph,paragraph]);assert.equal((await post(audit)).status,400);
     console.log('PASS local Codex proxy: loopback HTTP adapter, Unicode, restricted CLI flags, bounded parallelism and request validation');
   }finally{await new Promise(resolve=>server.close(resolve));}
   // Exercise the real spawn/file/cleanup path with a deterministic offline CLI.

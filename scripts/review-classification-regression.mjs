@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 export async function verifyReviewClassification(moduleFor){
   const {applyGraphicRegions,graphicCropBox}=await moduleFor('src/graphics.ts');
   const {canTranslate,validateProject}=await moduleFor('src/model.ts');
-  const {numericCoverage,visionNumbers}=await moduleFor('src/visionNumbers.ts');
+  const {hasSplitDecimal,numericCoverage,reconcilesSplitDecimals,visionNumbers}=await moduleFor('src/visionNumbers.ts');
   const vision=await moduleFor('src/vision.ts');
   const b=(id,kind,source,rect,extra={})=>({id,kind,source,rects:[rect],translation:'saved '+id,edited:false,...extra});
   const p={schema:1,pluginVersion:'test',source:{key:'REVIEW01',hash:'source',libraryID:1,title:'Review fixture'},pages:[{viewRect:[0,0,612,792]}],
@@ -52,6 +52,18 @@ export async function verifyReviewClassification(moduleFor){
   assert.equal(numericCoverage('2^{10}','210').matches,false,'an exponent cannot be merged into the base number');
   assert.deepEqual(numericCoverage('Figure 17 left; Figure 17 middle.','Figure 17 left.'),{missing:['17'],extra:[],matches:false});
   assert.deepEqual(numericCoverage('85% on H100.','85% on H200.'),{missing:['100'],extra:['200'],matches:false});
+  const localDecimal='1 .25–1.39× at 25 ms; delivers1 .5–1.8× at 48–52% lower latency.';
+  const imageDecimal=String.raw`\(1.25\text{–}1.39\times\) at 25 ms; delivers \(1.5\text{–}1.8\times\) at 48–52% lower latency.`;
+  assert.equal(hasSplitDecimal(localDecimal),true);
+  assert.equal(hasSplitDecimal('Version 1.5. Step 1. 5 requests.'),false);
+  assert.equal(numericCoverage(localDecimal,imageDecimal).matches,false,'strict comparison stays unchanged outside image reconciliation');
+  assert.ok(reconcilesSplitDecimals(localDecimal,imageDecimal));
+  assert.ok(reconcilesSplitDecimals(localDecimal,imageDecimal.replace('1.25','1 .25')),'align each split independently');
+  for(const incorrect of [imageDecimal.replace('1.25','1.26'),imageDecimal.replace('25 ms','50 ms'),
+    imageDecimal.replace('25 ms','ms'),imageDecimal.replace('1.25','1.5').replace('delivers \\(1.5','delivers \\(1.25')])
+    assert.equal(reconcilesSplitDecimals(localDecimal,incorrect),false,'decimal reconciliation cannot mask changed, missing or reordered numbers');
+  assert.equal(reconcilesSplitDecimals('Use 1. 5 requests.','Use 1.5 requests.'),false,'a sentence break is not a decimal split');
+  assert.equal(reconcilesSplitDecimals('Use 1\n.5 requests.','Use 1.5 requests.'),false,'never merge across a line break');
 
   const png='data:image/png;base64,'+Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC','base64').toString('base64');
   const block=b('ocr','body','Figure 17 left and Figure 17 middle explain this result.',[0,40,600,550,650]);

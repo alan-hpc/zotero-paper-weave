@@ -1,5 +1,7 @@
 import type {VisionRecord} from './vision';
+import type {SourceAuditRecord} from './sourceAudit';
 import {fingerprint} from './fingerprint';
+import {isListMarkerOnly} from './lists';
 import {FormulaImageProof,FormulaCheckpoint,validFormulaCrops,validFormulaSubset} from './formulaImages';
 export type Kind = 'body' | 'heading' | 'figure' | 'caption' | 'table' | 'math' | 'code' | 'reference' | 'keep';
 /** PDF user space: origin bottom left; [pageIndex, x0, y0, x1, y1]. */
@@ -30,14 +32,16 @@ export interface Block {
   kind: Kind;
   sourceType?: string;
   sourceFlowClass?: string;
+  listFromPrevious?: ListInfo;
   kindEdited?: boolean;
   /** Derived physical ownership: interior text is emitted once in its complete original region. */
   originalGraphic?: {anchorID:string;family:'figure'|'table'|'caption'|'algorithm'};
   sourceRepairReason?: string;
   vision?:VisionRecord;
+  sourceAudit?:SourceAuditRecord;
   visionHistory?:VisionRecord[];
   /** Explicit terminal content decision after bounded automatic recovery; wording is retained. */
-  automaticOriginal?:{version:1;recoveryVersion?:2;libraryID:number;sourceKey:string;sourceHash:string;inputKey:string;reason:string;at:string;model:string;evidence:string[]};
+  automaticOriginal?:{version:1;recoveryVersion?:2;libraryID:number;sourceKey:string;sourceHash:string;inputKey:string;reason:string;at:string;model:string;evidence:string[];sourceAuditKey?:string};
   /** Chinese prose independently verified against the PDF; only formulas use original outlines. */
   formulaImages?:FormulaImageProof;
   formulaProgress?:FormulaCheckpoint;
@@ -103,10 +107,11 @@ export interface ModelRouting {
   custom: ModelEndpoint;
 }
 /** Top-level endpoint fields remain compatible with projects using a single provider. No keys. */
-export interface Settings extends ModelEndpoint { prompt: string; routing?: ModelRouting;visionBeforeReview?:boolean }
+export interface Settings extends ModelEndpoint { prompt: string; routing?: ModelRouting;visionBeforeReview?:boolean;sourceAuditBeforeReview?:boolean }
 export const PROMPT_VERSION = '10';
 export const EXTRACTION_VERSION = 11;
-export const canTranslate = (b: Block) => (b.kind === 'body' || b.kind === 'heading') && (!b.originalGraphic || !!b.kindEdited)&&(!b.proseGroupAnchor||!!b.kindEdited);
+export const canTranslate = (b: Block) => (b.kind === 'body' || b.kind === 'heading') && (!b.originalGraphic || !!b.kindEdited)&&
+  (!b.proseGroupAnchor||!!b.kindEdited)&&!isListMarkerOnly(b);
 export const now = () => new Date().toISOString();
 export const blockInputKey=(b:Block)=>fingerprint(JSON.stringify([b.id,b.source,b.rects,...(b.proseGroup?[b.proseGroup]:[])]));
 export function automaticOriginalMatches(project:Project,b:Block):boolean {
@@ -168,9 +173,14 @@ export function validateProject(p: unknown): asserts p is Project {
       }
     }
     if(b.translationVisionKey!==undefined&&!/^[a-f0-9]{16}$/u.test(b.translationVisionKey))throw new Error('图片识别译文绑定无效。');
+    if(b.sourceAudit){const {inputKey,finding}=b.sourceAudit;
+      if(!/^[a-f0-9]{16}$/u.test(inputKey)||finding!==undefined&&(!finding||typeof finding.evidence!=='string'||!finding.evidence.trim()||finding.evidence.length>360||
+        typeof finding.reason!=='string'||!finding.reason.trim()||finding.reason.length>360))throw new Error('原文筛查记录无效。');
+    }
     if(b.automaticOriginal){const r=b.automaticOriginal;
       if(r.version!==1||r.libraryID!==a.source.libraryID||r.sourceKey!==a.source.key||r.sourceHash!==a.source.hash||
         !/^[a-f0-9]{16}$/u.test(r.inputKey)||typeof r.reason!=='string'||!r.reason.trim()||r.reason.length>1500||
+        r.sourceAuditKey!==undefined&&!/^[a-f0-9]{16}$/u.test(r.sourceAuditKey)||
         typeof r.at!=='string'||!Number.isFinite(Date.parse(r.at))||typeof r.model!=='string'||r.model.length>400||
         !Array.isArray(r.evidence)||!r.evidence.length||r.evidence.length>12||r.evidence.some(s=>!/^[a-f0-9]{16}$/u.test(s)))
         throw new Error('自动保留原文记录与论文不匹配或格式无效。');
@@ -199,7 +209,7 @@ export function validateProject(p: unknown): asserts p is Project {
     }
     if(b.visionHistory!==undefined&&(!Array.isArray(b.visionHistory)||b.visionHistory.length>3))throw new Error('图片识别历史格式无效。');
     for(const v of [...(b.visionHistory||[]),...(b.vision?[b.vision]:[])]){
-      if(v.recognitionVersion!==undefined&&![2,3,4,5].includes(v.recognitionVersion))throw new Error('图片识别流程版本无效。');
+      if(v.recognitionVersion!==undefined&&![2,3,4,5,6,7].includes(v.recognitionVersion))throw new Error('图片识别流程版本无效。');
       if(v.sourceStyleRestored!==undefined&&typeof v.sourceStyleRestored!=='boolean')throw new Error('数学样式修复记录无效。');
       if(v.protocol!==1||v.sourceHash!==a.source.hash||v.sourceKey!==a.source.key||v.blockID!==b.id||
         ![v.cacheKey,v.requestKey,v.inputKey,v.blockKey].every(s=>typeof s==='string'&&/^[a-f0-9]{16}$/u.test(s))||
@@ -211,8 +221,8 @@ export function validateProject(p: unknown): asserts p is Project {
         !Array.isArray(v.imageFingerprints)||!v.imageFingerprints.length||v.imageFingerprints.length>6||v.imageFingerprints.some(i=>!/^[a-f0-9]{16}$/u.test(i)))
         throw new Error('图片识别缓存与原文不匹配或格式无效。');
     }
-    if(b.list&&(typeof b.list.marker!=='string'||!b.list.marker||b.list.marker.length>24||
-      !Number.isInteger(b.list.depth)||b.list.depth<0||b.list.depth>16||typeof b.list.ordered!=='boolean'))
+    if([b.list,b.listFromPrevious].some(list=>list&&(typeof list.marker!=='string'||!list.marker||list.marker.length>24||
+      !Number.isInteger(list.depth)||list.depth<0||list.depth>16||typeof list.ordered!=='boolean')))
       throw new Error('翻译项目含无效的列表结构。');
     if(b.mathSpans!==undefined){
       if(!Array.isArray(b.mathSpans)||b.mathSpans.length>512)throw new Error('翻译项目含无效的公式对象。');

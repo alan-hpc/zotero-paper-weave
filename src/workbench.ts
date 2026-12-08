@@ -5,7 +5,8 @@ import { formatDuration, requestProgressText } from './progress';
 import { CODEX_DEFAULT, PROVIDERS, PROVIDER_LABELS, resolveSettings } from './settings';
 import { planProviders } from './routing';
 import { applyGraphicRegions } from './graphics';
-import { recognizeVision,activateVision,visionMatches,visionNeedsReview,visionTranslationKey,editVisionText,VisionImage,VisionMode } from './vision';
+import { recognizeVision,activateVision,retryAuditedOriginal,retryLegacySplitDecimal,sourceNeedsVision,visionMatches,visionNeedsReview,visionTranslationKey,editVisionText,VisionImage,VisionMode } from './vision';
+import {auditSource,pendingSourceAudit} from './sourceAudit';
 import {completeAutomaticReview} from './automaticReview';
 import {recoverFormulaImages} from './formulaRecovery';
 import {formulaImagesMatch} from './formulaImages';
@@ -20,9 +21,13 @@ async function initialize() {
 const host = (window as any).arguments[0];
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
 const input = (id: string) => $<HTMLInputElement>(id);
+const automaticVision=()=>input('vision-before-review').checked||input('source-audit-before-review').checked;
 const area = (id: string) => $<HTMLTextAreaElement>(id);
 let project: Project | null = null;
 let selected: Block | undefined;
+const paragraphFilters=['review','all','pending','editable','keep'] as const;
+let paragraphFilter:typeof paragraphFilters[number]='all';
+const sourceZooms=[['source-zoom-fit',100],['source-zoom-150',150],['source-zoom-200',200]] as const;
 let shownVisionImages:{blockID:string;images:VisionImage[]}|undefined;
 const visionDrafts=new Map<string,string>();
 let busy = false;
@@ -87,9 +92,10 @@ for(const [id,delta]of [['source-prev',-1],['source-next',1]] as const)bind(id,(
   if(!project||!selected)return;const page=sourcePage+delta;
   if(page>=0&&page<project.pages.length)void sourcePreview.show(project,selected,page);
 });
-$('source-zoom').addEventListener('change',()=>{
-  const zoom=Number(input('source-zoom').value)||1;
-  $('source-sheet').style.width=`${Math.min(2,Math.max(1,zoom))*100}%`;
+for(const [id,percent] of sourceZooms)bind(id,()=>{
+  if(!selected||switching)return;
+  for(const [choice] of sourceZooms)$(choice).setAttribute('aria-pressed',String(choice===id));
+  $('source-sheet').style.width=`${percent}%`;
   if(previewView?.dataURL)showSourcePreview(previewView);
 });
 const settingsPanel=$('settings-panel') as HTMLDetailsElement;
@@ -103,7 +109,7 @@ settingsPanel.addEventListener('keydown',event=>{
   if(!settingsPanel.open)return;
   if(event.key==='Escape'){event.preventDefault();closeSettings();}
   if(event.key==='Tab'){
-    const fields=[...$('settings-drawer').querySelectorAll<HTMLElement>('button,input,select,textarea,summary')]
+    const fields=[...$('settings-drawer').querySelectorAll<HTMLElement>('button,input,textarea,summary')]
       .filter(el=>!(el as HTMLInputElement).disabled&&el.getClientRects().length>0);
     const first=fields[0],last=fields.at(-1);
     if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus();}
@@ -142,13 +148,15 @@ function formSettings() {
   const profiles=Object.fromEntries(Object.entries(profileIDs).map(([name,ids])=>[name,{baseURL:input(ids.base).value.trim(),model:input(ids.model).value.trim()}])) as Record<ProviderName,ModelEndpoint>;
   const enabled=Object.fromEntries(PROVIDERS.map(name=>[name,input(`${name}-enabled`).checked])) as Record<ProviderName,boolean>;
   const primary=providerOrder.find(name=>enabled[name])||providerOrder[0];
-  return resolveSettings({...profiles[primary],prompt:area('prompt').value,visionBeforeReview:input('vision-before-review').checked,routing:{primary,order:[...providerOrder],enabled,autoFallback:input('auto-fallback').checked,...profiles}});
+  return resolveSettings({...profiles[primary],prompt:area('prompt').value,visionBeforeReview:input('vision-before-review').checked,
+    sourceAuditBeforeReview:input('source-audit-before-review').checked,routing:{primary,order:[...providerOrder],enabled,autoFallback:input('auto-fallback').checked,...profiles}});
 }
 function showSettings() {
   const s=resolveSettings(host.settings());providerOrder=[...s.routing.order];
   if(!settingsShown){editingModel=providerOrder.find(name=>s.routing.enabled[name]&&s.routing[name].model)||providerOrder[0];settingsShown=true;}
   input('auto-fallback').checked=s.routing.autoFallback;area('prompt').value=s.prompt;
   input('vision-before-review').checked=s.visionBeforeReview===true;
+  input('source-audit-before-review').checked=s.sourceAuditBeforeReview===true;
   for(const name of PROVIDERS){
     const ids=profileIDs[name];input(ids.base).value=s.routing[name].baseURL;input(ids.model).value=s.routing[name].model;
     input(`${name}-enabled`).checked=s.routing.enabled[name];
@@ -213,6 +221,7 @@ async function provider(signal: AbortSignal) {
   }), settings };
 }
 const labels: Record<Kind,string> = { body:'正文', heading:'标题', figure:'图', caption:'图注 / 表注', table:'表格', math:'公式', code:'代码', reference:'参考文献', keep:'保留英文' };
+const regionKinds=Object.keys(labels) as Kind[];
 const needsReview=visionNeedsReview;
 function reviewDetails(blocks:Block[]){
   return blocks.slice(0,3).map(b=>{
@@ -236,11 +245,21 @@ function updateControls() {
   const locked=busy||switching;
   document.body.classList.toggle('busy', locked);
   for (const id of actions) ($<HTMLButtonElement>(id)).disabled = locked || (!project && !settingActions.includes(id));
+  for(const filter of paragraphFilters)$<HTMLButtonElement>('filter-'+filter).disabled=locked||!project;
+  for(const [id] of sourceZooms)$<HTMLButtonElement>(id).disabled=!selected||switching;
   ($<HTMLButtonElement>('cancel')).disabled = !busy;
-  const settingFields=[...PROVIDERS.map(name=>`${name}-enabled`),'auto-fallback','vision-before-review','prompt',...Object.values(profileIDs).flatMap(ids=>[ids.base,ids.model,ids.key])];
-  for (const id of ['kind','translation','terms','make-preferred',...settingFields]) (input(id)).disabled = locked || (!project && !settingFields.includes(id));
+  const settingFields=[...PROVIDERS.map(name=>`${name}-enabled`),'auto-fallback','vision-before-review','source-audit-before-review','prompt',...Object.values(profileIDs).flatMap(ids=>[ids.base,ids.model,ids.key])];
+  for (const id of ['translation','terms','make-preferred',...settingFields]) (input(id)).disabled = locked || (!project && !settingFields.includes(id));
   configurationView();
   area('translation').disabled = locked || !selected || !canTranslate(selected);
+  $('kind-control').hidden=!selected;
+  $('kind-label').textContent=selected?labels[selected.kind]:'';
+  for(const kind of regionKinds){
+    const option=$<HTMLButtonElement>('kind-'+kind);
+    option.setAttribute('aria-pressed',String(selected?.kind===kind));
+    option.disabled=locked||!selected;
+  }
+  $<HTMLButtonElement>('save-edit').disabled=locked||!selected||!canTranslate(selected);
   $<HTMLButtonElement>('retranslate').disabled = locked || !selected || !canTranslate(selected);
   $<HTMLButtonElement>('vision-recognize').disabled=locked||!selected||!canTranslate(selected)||!!selected.frontMatter;
   $<HTMLButtonElement>('vision-preview').disabled=locked||!selected;
@@ -249,50 +268,89 @@ function updateControls() {
   $<HTMLButtonElement>('vision-save').disabled=locked||!selected?.vision;
   area('vision-text').disabled=locked||!selected?.vision;
 }
-function list() {
-  const root = $('block-list'); root.replaceChildren();
-  if (!project) return;
-  const translatable = project.blocks.filter(canTranslate);
-  const translated = translatable.filter(b => b.translation.trim()&&!automaticOriginalMatches(project!,b)).length;
-  const preserved=translatable.filter(b=>automaticOriginalMatches(project!,b)).length;
-  $('project-summary').textContent = `正文已处理 ${translated+preserved}/${translatable.length} 段 · 译文 ${translated} 段 · 自动保留原文 ${preserved} 段 · 图表等原文 ${project.blocks.length-translatable.length} 个区域`;
-  const inlineCount=project.blocks.reduce((n,b)=>n+(b.frontMatter&&b.kind==='keep'?0:b.mathSpans?.length||0),0),displayCount=project.blocks.filter(b=>b.kind==='math').length;
-  const reviewCount=project.blocks.filter(b=>needsReview(b)&&!b.edited&&!automaticOriginalMatches(project!,b)).length;
-  $('math-summary').textContent=`数学表达：行内 ${inlineCount} 处、独立公式 ${displayCount} 处 · ${reviewCount} 段待自动检查 · 已自动保留原文 ${preserved} 段`;
-  const filter = ($<HTMLSelectElement>('filter')).value;
-  for (const b of project.blocks) {
-    if ((filter === 'pending' && (!canTranslate(b) || !!b.translation.trim()||automaticOriginalMatches(project,b))) ||
-      (filter === 'editable' && !canTranslate(b)) || (filter === 'keep' && canTranslate(b))) continue;
-    if(filter==='math-review'&&!needsReview(b))continue;
+function paragraphNeedsReview(p:Project,b:Block):boolean {
+  if(!canTranslate(b))return false;
+  if(b.edited)return inlineMathPlan(visionRenderBlock(b)).needsReview;
+  return automaticOriginalMatches(p,b)||needsReview(b)||
+    (b.vision?.status==='review'&&!b.vision.active&&visionMatches(p,b));
+}
+function list(syncSelection=false) {
+  const root = $('block-list');
+  const focused=document.activeElement?.getAttribute('data-block-id');
+  root.replaceChildren();
+  const p=project;
+  if(!p)return;
+  const rows=p.blocks.map(block=>({block,editable:canTranslate(block),preserved:automaticOriginalMatches(p,block),review:paragraphNeedsReview(p,block)}));
+  const translatable=rows.filter(row=>row.editable);
+  const translated=translatable.filter(row=>row.block.translation.trim()&&!row.preserved).length;
+  const preserved=translatable.filter(row=>row.preserved).length;
+  $('project-summary').textContent = `正文已处理 ${translated+preserved}/${translatable.length} 段 · 译文 ${translated} 段 · 自动保留原文 ${preserved} 段 · 图表等原文 ${p.blocks.length-translatable.length} 个区域`;
+  const inlineCount=p.blocks.reduce((n,b)=>n+(b.frontMatter&&b.kind==='keep'?0:b.mathSpans?.length||0),0),displayCount=p.blocks.filter(b=>b.kind==='math').length;
+  const reviewRows=rows.filter(row=>row.review);
+  $('math-summary').textContent=`数学表达：行内 ${inlineCount} 处、独立公式 ${displayCount} 处 · ${reviewRows.length} 段待复核 · 已自动保留原文 ${preserved} 段`;
+  $('review-count').textContent=String(reviewRows.length);
+  for(const filter of paragraphFilters)$('filter-'+filter).setAttribute('aria-pressed',String(filter===paragraphFilter));
+  const prioritized=[...reviewRows.filter(row=>!row.preserved),...reviewRows.filter(row=>row.preserved)];
+  const ordered=[...prioritized,...rows.filter(row=>!row.review)];
+  const visible=ordered.filter(row=>paragraphFilter==='all'||paragraphFilter==='review'&&row.review||
+    paragraphFilter==='pending'&&row.editable&&!row.preserved&&!row.block.translation.trim()||
+    paragraphFilter==='editable'&&row.editable||paragraphFilter==='keep'&&!row.editable);
+  const empty=$('block-list-empty');
+  empty.hidden=visible.length>0;
+  empty.textContent=paragraphFilter==='review'?'没有需要复核的段落。':'此筛选下没有段落。';
+  if(syncSelection)showSelection((visible.find(row=>row.block.id===selected?.id)||visible[0])?.block,false);
+  for (const {block:b,editable,preserved,review} of visible) {
     const button = document.createElement('button');
+    button.type='button';
+    button.setAttribute('data-block-id',b.id);
     button.classList.toggle('current', b.id === selected?.id);
+    if(b.id===selected?.id)button.setAttribute('aria-current','true');
     const meta = document.createElement('span'); meta.className = 'block-meta';
-    const state=formulaImagesMatch(project,b)?'中文已核验，原公式嵌入':automaticOriginalMatches(project,b)?'自动复查完成，保留原文':b.translationFailure?'保护校验待恢复':needsReview(b)?'格式待自动检查':b.edited?'已修订':b.translation?'已翻译':'待翻译';
-    meta.textContent = `${b.id} · p.${b.rects[0]?.[0]+1} · ${b.proseGroupAnchor?'已合并到 '+b.proseGroupAnchor:b.proseGroup?'组合正文':b.originalGraphic?(b.originalGraphic.family==='algorithm'?'算法区域（整组保留）':'图表区域（整组保留）'):b.frontMatter&&b.kind==='keep'?'作者信息（仅左侧）':labels[b.kind]} · ${canTranslate(b) ? state : b.proseGroupAnchor?'旧译文保留':'原文'}${b.vision?.active?' · 图片识别已采用':''}${b.translationRecovery?' · 恢复进度 '+b.translationRecovery.completed.length+'/'+b.translationRecovery.total:''}`;
+    const state=preserved?'保留原文 · 可复核':b.translationFailure?'保护校验待恢复':review?'待复核':formulaImagesMatch(p,b)?'中文已核验，原公式嵌入':b.edited?'已修订':b.translation?'已翻译':'待翻译';
+    meta.textContent = `${b.id} · p.${b.rects[0]?.[0]+1} · ${b.proseGroupAnchor?'已合并到 '+b.proseGroupAnchor:b.proseGroup?'组合正文':b.originalGraphic?(b.originalGraphic.family==='algorithm'?'算法区域（整组保留）':'图表区域（整组保留）'):b.frontMatter&&b.kind==='keep'?'作者信息（仅左侧）':labels[b.kind]} · ${editable ? state : b.proseGroupAnchor?'旧译文保留':'原文'}${b.vision?.active?' · 图片识别已采用':''}${b.translationRecovery?' · 恢复进度 '+b.translationRecovery.completed.length+'/'+b.translationRecovery.total:''}`;
     if(b.formulaProgress)meta.textContent+=` · 公式核验 ${b.formulaProgress.approved.length}/${b.mathSpans?.length||0}`;
     const excerpt = document.createElement('span'); excerpt.textContent = b.source.slice(0,90) || '[PDF 图形区域]';
     button.append(meta, excerpt); button.addEventListener('click', () => select(b)); root.appendChild(button);
+    if(b.id===focused)button.focus({preventScroll:true});
+    if(syncSelection&&b.id===selected?.id)button.scrollIntoView?.({block:'nearest'});
   }
 }
-function select(block: Block,follow=true) {
+function showSelection(block: Block|undefined,follow=true) {
   const previousID=selected?.id;
   selected = block;
+  if(previousID!==block?.id)$<HTMLDetailsElement>('kind-control').open=false;
+  if(!block){
+    if(previousID)sourcePreview.cancel();
+    previewView=undefined;sourcePage=0;
+    $('source-page-label').textContent='原文预览';
+    $('source-preview-status').textContent='选择段落后定位对应原文。';
+    $('source-image').hidden=true;
+    $('source-highlights').replaceChildren();
+    input('source-prev').disabled=input('source-next').disabled=true;
+    $('block-title').textContent='请选择段落';
+    area('source').value=area('translation').value='';
+    $('edit-status').textContent='';
+    showVision();
+    return;
+  }
   if(follow||previousID!==block.id)void sourcePreview.show(project!,block);
   $('block-title').textContent = `${block.id} · 源页 ${block.rects.map(r => r[0]+1).filter((p,i,a) => a.indexOf(p) === i).join(', ')}`;
   area('source').value = block.proseGroup?.source||block.source;
   area('translation').value = block.translation;
-  ($<HTMLSelectElement>('kind')).value = block.kind;
   showVision(block);
   $('edit-status').textContent = automaticOriginalMatches(project!,block)?`自动复查已完成，本段在 PDF 中保留原文，无需确认。${block.automaticOriginal!.reason} 已有中文保留，可随时修订或重译。`:block.originalGraphic?'本段已包含在完整原文区域中，不会重复翻译或输出；旧译文仍保留。可手动改为正文以单独翻译。':block.translationFailure?translationFailureText(block):block.sourceRepairReason|| (block.frontMatter&&block.kind==='keep'?'作者信息仅保留在左侧原页，不参与翻译；已有译文缓存保留。':needsReview(block) ? '生成 PDF 时自动检查本段；识别无法确认时保留原文，无需逐段确认。' : block.edited ? '人工修订会保留' : '');
-  list(); updateControls();
 }
-function showVision(block:Block){
-  const v=block.vision;
-  area('vision-text').value=visionDrafts.get(block.id)??v?.sourceText??'';
+function select(block:Block) {
+  showSelection(block);
+  list();updateControls();
+}
+function showVision(block?:Block){
+  const v=block?.vision;
+  area('vision-text').value=(block?visionDrafts.get(block.id):undefined)??v?.sourceText??'';
   $('vision-result').hidden=!v;
-  $('vision-status').textContent=v?`${v.model} · ${v.active?'已采用':'识别候选'}${v.manuallyEdited?' · 识别原文已人工修订':''} · ${project&&visionMatches(project,block)?automaticOriginalMatches(project,block)?'自动处理完成，本段保留原文':v.status==='ready'?'结构校验通过':'待自动复查':'原文已变化，将重新识别'}${v.issues.length?' · '+v.issues.join('；'):''}`:'尚未识别；本操作会把当前段落截图发送到当前选定的模型。';
+  $('vision-status').textContent=v&&block?`${v.model} · ${v.active?'已采用':'识别候选'}${v.manuallyEdited?' · 识别原文已人工修订':''} · ${project&&visionMatches(project,block)?automaticOriginalMatches(project,block)?'自动处理完成，本段保留原文':v.status==='ready'?'结构校验通过':'待自动复查':'原文已变化，将重新识别'}${v.issues.length?' · '+v.issues.join('；'):''}`:'尚未识别；本操作会把当前段落截图发送到当前选定的模型。';
   const root=$('vision-images');root.replaceChildren();
-  if(shownVisionImages?.blockID===block.id)for(const picture of shownVisionImages.images){
+  if(block&&shownVisionImages?.blockID===block.id)for(const picture of shownVisionImages.images){
     const img=document.createElement('img');img.setAttribute('src',picture.dataURL);img.setAttribute('alt',`原文第 ${picture.pageIndex+1} 页目标区域`);img.setAttribute('style','max-width:100%;height:auto;border:1px solid #dce2e5;margin:8px 0;');root.append(img);
   }
 }
@@ -302,9 +360,7 @@ function refresh() {
   area('terms').value = project.terms.map(t => t.source).join('\n');
   $('terms-action').textContent = project.terminologyReady ? '重新识别术语（覆盖词表）' :
     project.terminologyBatches?.length ? `继续识别术语（已保存 ${project.terminologyBatches.length} 批）` : '识别本文术语';
-  if (selected) select(project.blocks.find(b => b.id === selected!.id) || project.blocks[0],false);
-  else if (project.blocks.length) select(project.blocks[0]);
-  updateControls();
+  list(true);updateControls();
 }
 async function save() {
   clearTimeout(autosave);
@@ -356,7 +412,11 @@ bind('use-codex-proxy',()=>{
 bind('delete-key', async () => { await persistSettings('custom'); status('已删除模型 3 在此地址的 Key。'); });
 bind('delete-codex-key', async () => { await persistSettings('codex'); status('已删除模型 1 在此地址的 Key。'); });
 bind('delete-deepseek-key', async () => { await persistSettings('deepseek'); status('已删除模型 2 在此地址的 Key。'); });
-bind('save-edit', async () => { await save(); status('修订已保存；点击「翻译并生成 PDF」可更新阅读副本。'); });
+bind('save-edit', async () => {
+  await save(); list(true);updateControls();
+  status(selected&&project&&paragraphNeedsReview(project,selected)?`${selected.id} 的修订已保存。公式仍缺少可靠对应，当前导出会保留原文。`:
+    '修订已保存；点击「翻译并生成 PDF」可更新阅读副本。');
+});
 bind('cancel', () => { abort?.abort(); status('正在取消当前任务；已保存的译文会保留…'); });
 async function identifyTerms(client: Provider) {
   const saved=project!.terminologyBatches || [];
@@ -453,9 +513,9 @@ bind('translate', () => run(async signal => {
   await translateRemaining(client, settings, signal);
 }));
 async function repairReview(signal:AbortSignal,onlyIDs?:Set<string>){
-  if(input('vision-before-review').checked){
+  if(automaticVision()){
     const candidates=project!.blocks.filter(b=>canTranslate(b)&&(!onlyIDs||onlyIDs.has(b.id))&&visionNeedsReview(b)&&!b.edited&&
-      (!automaticOriginalMatches(project!,b)||b.automaticOriginal!.recoveryVersion!==2));
+      (!automaticOriginalMatches(project!,b)||b.automaticOriginal!.recoveryVersion!==2||retryLegacySplitDecimal(project!,b)||retryAuditedOriginal(b)));
     if(!candidates.length)return;
     const vision=await visionClient(signal);
     let translation:Awaited<ReturnType<typeof provider>>|undefined;
@@ -556,7 +616,7 @@ bind('retranslate', () => run(async signal => {
   await save(); status(`${block.id} 已重新翻译并保存。`);
 }));
 async function generatePDF(signal: AbortSignal) {
-  const mathReview=new Set<string>();
+  const mathReview=new Set<string>(),shownText=new Set<string>();
   phase('准备 PDF 排版');
   status('正在准备 PDF 排版…');
   const clone=(value:Uint8Array|ArrayBuffer,target:object)=>host.cloneBytes(value,target);
@@ -568,29 +628,50 @@ async function generatePDF(signal: AbortSignal) {
     if(step)phase(step[1],Number(step[2])-1,Number(step[3]),'页');else phase('写入 PDF');
     status(message);
   },{monoFontBytes:monoFont,onPlacement:p=>{
-    if(p.mathReview){mathReview.add(p.blockID);const block=project!.blocks.find(b=>b.id===p.blockID);if(block)block.translationNeedsRefresh=true;}
+    if(p.mathReview)mathReview.add(p.blockID);
+    if(p.kind==='text')shownText.add(p.blockID);
   }});
   signal.throwIfAborted();
+  for(const b of project!.blocks){
+    if(mathReview.has(b.id))b.translationNeedsRefresh=true;
+    else if(b.edited&&shownText.has(b.id)&&!b.sourceRepairReason)b.translationNeedsRefresh=false;
+  }
   const layoutRepair=[...mathReview].filter(id=>{const b=project!.blocks.find(b=>b.id===id)!;return !b.edited&&!automaticOriginalMatches(project!,b);});
-  if(input('vision-before-review').checked&&layoutRepair.length){
+  if(automaticVision()&&layoutRepair.length){
     revision++;dirty=true;await save();
     throw Object.assign(new Error('排版检查发现可自动恢复的公式区域，正在继续修复。'),{code:'PW_RENDER_REPAIR',blockIDs:layoutRepair});
   }
   phase('保存 Zotero 附件');status('PDF 排版完成，正在保存并打开附件…');
   const result = await host.attachPDF(host.item,project,output,input('make-preferred').checked);
-  status(result.preferenceError ? `双语 PDF 已生成。优先打开未生效：${result.preferenceError}` :
-    result.preferredSet ? '已生成原文 60% / 中文 40% 的双语 PDF，并设为这篇论文优先打开的附件。' : '已生成原文 60% / 中文 40% 的双语 PDF，并在 Zotero 中打开。');
-  if(mathReview.size)status(`PDF 已生成；${mathReview.size} 段公式对应需复核，本次保留原文。可在「公式 / 格式需复核」中修订。`);
   const preserved=project!.blocks.filter(b=>!b.originalGraphic&&!b.proseGroupAnchor&&automaticOriginalMatches(project!,b));
-  if(preserved.length)status(`PDF 已生成；自动复查后 ${preserved.length} 段保留原文图像，其余正文已翻译。无需逐段确认，已有中文和诊断已保存。${result.preferenceError?'优先打开未生效：'+result.preferenceError:''}`);
   const hybrid=project!.blocks.filter(b=>formulaImagesMatch(project!,b));
-  if(hybrid.length&&!preserved.length)status(`PDF 已生成；${hybrid.length} 段中文及公式位置已自动核验，${hybrid.reduce((n,b)=>n+b.formulaImages!.crops.length,0)} 处公式按原貌嵌入，中文正文完整保留。${result.preferenceError?'优先打开未生效：'+result.preferenceError:''}`);
-  if(result.outputWarning)status(`PDF 已保存；${result.outputWarning}。`);
+  status([
+    result.preferredSet?'已生成双语 PDF，并已设为优先打开的附件。':'已生成双语 PDF。',
+    mathReview.size?`${mathReview.size} 段公式仍未确认，本次保留原文（${[...mathReview].join('、')}）。`:'',
+    preserved.length?`自动复查后 ${preserved.length} 段保留原文图像，无需逐段确认。`:'',
+    hybrid.length?`${hybrid.length} 段保留中文及已核验的原公式。`:'',
+    result.preferenceError?`优先打开未生效：${result.preferenceError}。`:'',
+    result.outputWarning?`${result.outputWarning}。`:''
+  ].filter(Boolean).join(''));
 }
 bind('prefer-original', () => run(async () => { await host.preferOriginal(host.item); status('这篇论文已改为优先打开原文。'); }));
 async function translateAndGenerate(signal:AbortSignal,retranslate=false) {
   applyGraphicRegions(project!);applyProseGroups(project!);
   revision++;dirty=true;await save();
+  if(input('source-audit-before-review').checked){
+    const pending=pendingSourceAudit(project!);
+    if(pending.length){
+      const {client}=await provider(signal);
+      try{
+        await auditSource(client,pending,signal,(completed,total)=>{
+          phase('筛查原文提取异常',completed,total,'段');status(`正在筛查原文提取异常 ${completed}/${total} 段…`);
+        },async()=>{revision++;dirty=true;await save();});
+      }catch(error:any){
+        if(error?.status===400&&error?.code==='unsupported_task')throw new Error('本机代理尚不支持全文提取筛查；请更新并重启配套代理。');
+        throw error;
+      }
+    }
+  }
   if(retranslate||project!.retranslation){
     const {client,settings}=await provider(signal);
     if(!project!.terminologyReady)await identifyTerms(client);
@@ -598,22 +679,24 @@ async function translateAndGenerate(signal:AbortSignal,retranslate=false) {
     revision++;dirty=true;await save();
     try{await translateRemaining(client,settings,signal,false,pending);}
     catch(error:any){
-      if(error?.code!=='PW_PROTECTION_BATCH'||!input('vision-before-review').checked)throw error;
+      if(error?.code!=='PW_PROTECTION_BATCH'||!automaticVision())throw error;
       await repairReview(signal,new Set(error.blockIDs));
     }
     if(project!.retranslation?.pending.length)throw new Error(`还有 ${project!.retranslation.pending.length} 段重译未完成。旧 PDF 保留，点击「继续重译并生成 PDF」续跑。`);
   }
-  const formulaResume=project!.blocks.filter(b=>canTranslate(b)&&!b.edited&&b.formulaProgress).map(b=>b.id);
-  if(input('vision-before-review').checked&&formulaResume.length)await repairReview(signal,new Set(formulaResume));
+  if(automaticVision()){
+    const earlyReview=project!.blocks.filter(b=>canTranslate(b)&&!b.edited&&(b.formulaProgress||!b.translation.trim()&&sourceNeedsVision(b)));
+    if(earlyReview.length)await repairReview(signal,new Set(earlyReview.map(b=>b.id)));
+  }
   if(project!.blocks.some(block=>canTranslate(block)&&!automaticOriginalMatches(project!,block)&&!block.translation.trim())) {
     const { client, settings } = await provider(signal);
     try{await translateRemaining(client, settings, signal);}catch(error:any){
-      if(error?.code!=='PW_PROTECTION_BATCH'||!input('vision-before-review').checked)throw error;
+      if(error?.code!=='PW_PROTECTION_BATCH'||!automaticVision())throw error;
       status(`已保存其他段落，正在为 ${error.blockIDs.join('、')} 恢复保护内容…`);
       await repairReview(signal,new Set(error.blockIDs));
     }
   }
-  if(input('vision-before-review').checked&&project!.blocks.some(b=>canTranslate(b)&&needsReview(b)&&!b.edited)){
+  if(automaticVision()&&project!.blocks.some(b=>canTranslate(b)&&needsReview(b)&&!b.edited)){
     await repairReview(signal);
     const unresolved=project!.blocks.filter(b=>canTranslate(b)&&needsReview(b)&&!b.edited&&!automaticOriginalMatches(project!,b));
     if(unresolved.length)throw new Error(`自动恢复未完成：${reviewDetails(unresolved)}。已有进度已保存。`);
@@ -629,7 +712,10 @@ bind('start', () => run(signal=>translateAndGenerate(signal)));
 bind('restart', () => run(signal=>translateAndGenerate(signal,true)));
 bind('export', () => run(async () => { await host.exportProject(window, project); status('导出操作完成。项目包含论文文本，请按需要保管。'); }));
 bind('import', () => run(async () => { const p = await host.importProject(window,host.item,project); if (p) { project = p; status('已导入修订；可以重新生成 PDF。'); } }));
-$('filter').addEventListener('change', list);
+for(const filter of paragraphFilters)bind('filter-'+filter,()=>{
+  if(busy||switching||!project)return;
+  paragraphFilter=filter;list(true);updateControls();
+});
 $('translation').addEventListener('input', () => { if (selected) {
   const updated=area('translation').value;
   selected.translationBoldRanges=remapTextRanges(selected.translation,updated,selected.translationBoldRanges);
@@ -642,7 +728,19 @@ $('vision-text').addEventListener('input',()=>{if(selected?.vision){
   if(text===selected.vision.sourceText)visionDrafts.delete(selected.id);else visionDrafts.set(selected.id,text);
   $('vision-status').textContent=visionDrafts.has(selected.id)?'识别修订尚未保存；验证失败时会保留此草稿，便于继续修改。':'识别原文没有未保存的修改。';
 }});
-$('kind').addEventListener('change', () => { if (selected) { selected.kind = ($<HTMLSelectElement>('kind')).value as Kind; selected.kindEdited=true;delete selected.formulaProgress;delete selected.formulaImages;delete selected.automaticOriginal;applyGraphicRegions(project!);applyProseGroups(project!); changed(); list(); updateControls(); } });
+for(const kind of regionKinds)bind('kind-'+kind,()=>{
+  if(!project||!selected||busy||switching)return;
+  $<HTMLDetailsElement>('kind-control').open=false;
+  if(selected.kind!==kind){
+    selected.kind=kind;selected.kindEdited=true;
+    delete selected.formulaProgress;
+    delete selected.formulaImages;
+    delete selected.automaticOriginal;
+    applyGraphicRegions(project);applyProseGroups(project);
+    changed();list(true);updateControls();
+  }
+  $(selected?'kind-summary':'filter-'+paragraphFilter).focus();
+});
 for(const ids of Object.values(profileIDs)){
   input(ids.base).addEventListener('change',configurationView);
   input(ids.model).addEventListener('change',configurationView);
@@ -686,16 +784,17 @@ const currentTitle=()=>project?.source.title||host.binding?.title||$('paper-titl
   document.title=`PaperWeave · ${$('paper-title').textContent}`;
   await run(async signal => {
     phase('读取 PDF 项目');status('正在读取论文项目…');
-    const loaded=await host.loadProject(host.item,status,signal);
+    const loaded:Project=await host.loadProject(host.item,status,signal);
     if(host.binding&&(loaded.source.libraryID!==host.binding.libraryID||loaded.source.key!==host.binding.key))
       throw new Error('返回的译文项目与目标论文不一致，已停止载入，请重新打开目标 PDF。');
     project=loaded;
+    const reviewCount=loaded.blocks.filter(b=>paragraphNeedsReview(loaded,b)).length;
+    paragraphFilter=reviewCount?'review':'all';
     $('paper-title').textContent=project!.source.title||$('paper-title').textContent;
     document.title=`PaperWeave · ${$('paper-title').textContent}`;
     status(`已载入 ${project!.blocks.length} 个区域；点击「翻译并生成 PDF」自动处理。`);
     if (project!.pages.some(p => p.extractionDegraded)) status('部分页面的版面分析已降级，生成时将自动检查疑难段落。');
-    const refreshCount=project!.blocks.filter(needsReview).length;
-    if(refreshCount)status(`结构升级已保留已有译文；${refreshCount} 段旧译文需按新格式重译或手动复核。已修订段落不会自动覆盖。`);
+    if(reviewCount)status(`已载入 ${loaded.blocks.length} 个区域，${reviewCount} 段可在「待复核」中查看。`);
     if(project!.extractionUpgradeAttempted===EXTRACTION_VERSION && project!.extractionVersion!==EXTRACTION_VERSION)
       status('未能安全更新旧项目的段落结构，原项目与译文均已保留。');
   });

@@ -10,6 +10,8 @@ export async function verifyTranslationParts(moduleFor){
   assert.equal(visionCrops(cropProject,target)[0].box.right,506,'same-column source geometry restores clipped line endings');
   assert.equal(target.rects[0][3],494,'capture recovery never changes stored source coordinates');
   assert.equal(visionCrops(cropProject,{...target,kindEdited:true})[0].box.right,496,'manual classification retains its explicit source box');
+  const atPageEdge={...target,rects:[[0,108,100,612,150]],mathSpans:[{rects:[[0,600,130,613,145]]}]};
+  assert.equal(visionCrops(cropProject,atPageEdge,'context').length,1,'a clipped detail cannot prevent capture of its visible paragraph');
   const echo=p=>({translation:p.paragraph});
   const settings={baseURL:'https://example.test/v1',model:'mock',prompt:''};
   const source=Array.from({length:9},(_,i)=>`Sentence ${i+1} uses GPU and kernel with \\(R_{${i}}\\), preserving the original context.`).join(' ');

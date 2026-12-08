@@ -1,4 +1,5 @@
 import type {Block,Project,Rect} from './model';
+import {applySeparatedListMarkers} from './lists';
 
 /** Repair a paragraph split by an inline-math SDT node without deleting saved blocks. */
 export function applyProseGroups(project:Project):{changed:boolean}{
@@ -27,7 +28,7 @@ export function applyProseGroups(project:Project):{changed:boolean}{
       if(anchor)b.proseGroupAnchor=anchor;else delete b.proseGroupAnchor;
     }
   }
-  return{changed};
+  return{changed:applySeparatedListMarkers(project.blocks)||changed};
 }
 export function proseSourceBlock(b:Block):Block {
   return b.proseGroup?{...b,source:b.proseGroup.source,rects:b.proseGroup.rects,mathSpans:[],translationMathRefs:[],sourceBoldRanges:[],boldWhole:false}:b;
